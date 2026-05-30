@@ -27,8 +27,10 @@ state.json
 DICOMDIR
 dicomdir
 # Exported images / generated PDFs (default output lands in the OS data dir, but
-# guard against any landing in the tree).
+# guard against any landing in the tree). selftest-out/ holds images derived
+# from real patient data during `dicom-mcp selftest` — must never be committed.
 /out/
+/selftest-out/
 *.exported.png
 *.report.pdf
 !tests/data/**

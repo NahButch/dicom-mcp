@@ -24,8 +24,7 @@ use std::path::Path;
 use dicom::dictionary_std::tags;
 use dicom::object::open_file;
 use dicom::pixeldata::{
-    ConvertOptions, ModalityLutOption, PhotometricInterpretationOption, PixelDecoder,
-    PixelRepresentation,
+    ConvertOptions, ModalityLutOption, PhotometricInterpretation, PixelDecoder, PixelRepresentation,
 };
 use printpdf::{RawImage, RawImageData, RawImageFormat};
 
@@ -109,11 +108,24 @@ pub fn decode(path: &Path, mode: RenderMode) -> Result<DecodedImage> {
             (gray, offset)
         }
         RenderMode::Windowed => {
-            let opts = ConvertOptions::new()
-                .with_photometric_interpretation(PhotometricInterpretationOption::InvertMonochrome1)
-                .force_16bit();
-            let gray: Vec<u16> = dec.to_vec_frame_with_options(0, &opts).map_err(map_err)?;
-            (gray, 0)
+            // Manual windowing for robustness: the library's VOI-LUT path can
+            // fail ("Could not create LUT for target data type") on signed
+            // 16-bit input. We take RAW stored values, apply the modality
+            // rescale ourselves, then a linear window/level into the full
+            // 16-bit range — inverting MONOCHROME1 for display.
+            let opts = ConvertOptions::new().with_modality_lut(ModalityLutOption::None);
+            let raw: Vec<f64> = dec.to_vec_frame_with_options(0, &opts).map_err(map_err)?;
+            let (slope, intercept) = dec
+                .rescale()
+                .ok()
+                .and_then(|r| r.first().copied())
+                .map(|r| (r.slope, r.intercept))
+                .unwrap_or((1.0, 0.0));
+            let wc = crate::dcm::float_of(&obj, tags::WINDOW_CENTER);
+            let ww = crate::dcm::float_of(&obj, tags::WINDOW_WIDTH);
+            let inverted =
+                dec.photometric_interpretation() == &PhotometricInterpretation::Monochrome1;
+            (window_to_u16(&raw, slope, intercept, wc, ww, inverted), 0)
         }
     };
 
@@ -123,6 +135,52 @@ pub fn decode(path: &Path, mode: RenderMode) -> Result<DecodedImage> {
         pixels: Pixels::Gray16(gray),
         applied_offset,
     })
+}
+
+/// Apply a linear window/level to rescaled stored values, mapping the window
+/// `[center - width/2, center + width/2]` onto the full 16-bit range. Uses the
+/// file's WindowCenter/WindowWidth when present, otherwise auto-windows to the
+/// data's min/max. Inverts for MONOCHROME1.
+fn window_to_u16(
+    raw: &[f64],
+    slope: f64,
+    intercept: f64,
+    wc: Option<f64>,
+    ww: Option<f64>,
+    inverted: bool,
+) -> Vec<u16> {
+    let (center, width) = match (wc, ww) {
+        (Some(c), Some(w)) if w > 0.0 => (c, w),
+        _ => {
+            let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+            for &v in raw {
+                let m = v * slope + intercept;
+                if m < lo {
+                    lo = m;
+                }
+                if m > hi {
+                    hi = m;
+                }
+            }
+            if !lo.is_finite() || !hi.is_finite() || hi <= lo {
+                (0.0, 1.0)
+            } else {
+                ((lo + hi) / 2.0, (hi - lo).max(1.0))
+            }
+        }
+    };
+    let lo = center - width / 2.0;
+    let scale = 65535.0 / width;
+    raw.iter()
+        .map(|&v| {
+            let m = v * slope + intercept;
+            let mut t = ((m - lo) * scale).clamp(0.0, 65535.0);
+            if inverted {
+                t = 65535.0 - t;
+            }
+            t as u16
+        })
+        .collect()
 }
 
 /// Encode a decoded image to lossless PNG with maximum compression
