@@ -97,8 +97,14 @@ cargo build --release
 
 Requires Rust ≥ 1.85 (edition 2024). Pure-Rust DICOM decoders are used
 (`dicom-pixeldata`'s `native` feature), so there's no C toolchain, GDCM, or
-OpenJPEG dependency. Some exotic JPEG 2000 transfer syntaxes may not decode;
-those report a clear `PixelDecode` error.
+OpenJPEG dependency.
+
+> **JPEG 2000:** pixel decoding of JPEG 2000 frames
+> (`1.2.840.10008.1.2.4.90/.91`) is **not currently supported** — those frames
+> return a clean `PixelDecode` error (metadata still reads fine). Many PACS
+> exports use JPEG 2000, so this matters. See
+> [KNOWN_ISSUES.md](KNOWN_ISSUES.md) for the reason (an uncatchable abort in the
+> pure-Rust `openjp2` decoder) and the options to enable it.
 
 ## Running
 

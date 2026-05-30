@@ -90,6 +90,18 @@ enum Command {
         #[arg(long, default_value = "selftest-out")]
         out: PathBuf,
     },
+
+    /// Walk a folder and attempt anonymized metadata extraction (and a pixel
+    /// decode) on EVERY file, regardless of name/extension — no DICOMDIR
+    /// required. Reports per-file ok/skip and timings. Useful for testing
+    /// extraction on a folder of loose / random images. Read-only.
+    ExtractDir {
+        /// Folder to walk.
+        path: PathBuf,
+        /// Also try a full pixel decode (not just header metadata).
+        #[arg(long)]
+        decode: bool,
+    },
 }
 
 fn main() -> ExitCode {
@@ -158,6 +170,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         }
         Command::Scan { path, probe } => run_scan(&path, probe),
         Command::Selftest { path, out } => run_selftest(&path, &out),
+        Command::ExtractDir { path, decode } => run_extract_dir(&path, decode),
         Command::Serve {
             check,
             ephemeral,
@@ -237,8 +250,9 @@ fn run_scan(path: &std::path::Path, probe: bool) -> Result<(), Box<dyn std::erro
                 if let Some(img) = series.images.first() {
                     match meta::extract(&img.path) {
                         Ok(m) => println!(
-                            "        probe img1: {}",
-                            m.summary.as_deref().unwrap_or("(no summary)")
+                            "        probe img1: {}  [TS {}]",
+                            m.summary.as_deref().unwrap_or("(no summary)"),
+                            m.transfer_syntax.as_deref().unwrap_or("?")
                         ),
                         Err(e) => println!("        probe img1 FAILED: {e}"),
                     }
@@ -320,6 +334,73 @@ fn run_selftest(path: &std::path::Path, out: &std::path::Path) -> Result<(), Box
     println!("  adjacency PDF    : {} bytes -> {}", adj.len(), adj_out.display());
 
     println!("\nAll export paths succeeded.");
+    Ok(())
+}
+
+/// Utility command: attempt extraction on every file under a folder. Tests
+/// extraction robustness on loose / random images (DICOM and non-DICOM alike).
+fn run_extract_dir(path: &std::path::Path, decode: bool) -> Result<(), Box<dyn std::error::Error>> {
+    use std::time::Instant;
+
+    // Collect every file, recursively.
+    let mut files = Vec::new();
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for e in entries.flatten() {
+            let p = e.path();
+            match e.file_type() {
+                Ok(ft) if ft.is_dir() => stack.push(p),
+                Ok(ft) if ft.is_file() => files.push(p),
+                _ => {}
+            }
+        }
+    }
+    files.sort();
+    println!("Found {} file(s) under {}\n", files.len(), path.display());
+
+    let (mut ok, mut skipped) = (0usize, 0usize);
+    let overall = Instant::now();
+    for f in &files {
+        let name = f.file_name().and_then(|s| s.to_str()).unwrap_or("?");
+        let t = Instant::now();
+        match meta::extract(f) {
+            Ok(m) => {
+                let ms = t.elapsed().as_millis();
+                let mut line = format!(
+                    "  OK   {name:<24} {:>5}ms  {}",
+                    ms,
+                    m.summary.as_deref().unwrap_or("(no summary)")
+                );
+                if decode {
+                    let dt = Instant::now();
+                    match imaging::decode(f, imaging::RenderMode::RawLossless) {
+                        Ok(img) => {
+                            let enc = Instant::now();
+                            let png = imaging::encode_png(&img).map(|b| b.len()).unwrap_or(0);
+                            line.push_str(&format!(
+                                "  [decode {}ms, png {} bytes in {}ms]",
+                                dt.elapsed().as_millis(),
+                                png,
+                                enc.elapsed().as_millis()
+                            ));
+                        }
+                        Err(e) => line.push_str(&format!("  [decode FAILED: {e}]")),
+                    }
+                }
+                println!("{line}");
+                ok += 1;
+            }
+            Err(e) => {
+                println!("  SKIP {name:<24}        {} ({})", e.kind(), e.category().as_str());
+                skipped += 1;
+            }
+        }
+    }
+    println!(
+        "\n{ok} extracted, {skipped} skipped, in {} ms total",
+        overall.elapsed().as_millis()
+    );
     Ok(())
 }
 

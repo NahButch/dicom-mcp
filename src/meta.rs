@@ -42,6 +42,10 @@ pub struct ImageMeta {
     pub photometric_interpretation: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub number_of_frames: Option<i64>,
+    /// Transfer syntax UID of the stored pixel data (e.g. uncompressed,
+    /// RLE, JPEG, JPEG 2000). Useful for diagnosing decode support.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transfer_syntax: Option<String>,
     /// Uncompressed stored pixel size in bytes (rows·cols·samples·bytes/sample·frames).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stored_pixel_bytes: Option<i64>,
@@ -97,6 +101,11 @@ pub fn extract(path: &Path) -> Result<ImageMeta> {
             reason: e.to_string(),
         })?;
 
+    let transfer_syntax = {
+        let ts = obj.meta().transfer_syntax().trim_matches(|c: char| c == '\0' || c == ' ');
+        if ts.is_empty() { None } else { Some(ts.to_string()) }
+    };
+
     let rows = int_of(&obj, tags::ROWS);
     let columns = int_of(&obj, tags::COLUMNS);
     let samples_per_pixel = int_of(&obj, tags::SAMPLES_PER_PIXEL).or(Some(1));
@@ -141,6 +150,7 @@ pub fn extract(path: &Path) -> Result<ImageMeta> {
         pixel_type,
         photometric_interpretation: photometric,
         number_of_frames,
+        transfer_syntax,
         stored_pixel_bytes,
         summary,
         slice_thickness_mm: float_of(&obj, tags::SLICE_THICKNESS),
