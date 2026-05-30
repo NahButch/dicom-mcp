@@ -1,0 +1,322 @@
+//! Pixel decoding and lossless image export.
+//!
+//! Two render intents:
+//!
+//!   * [`RenderMode::RawLossless`] — the raw *stored* pixel values at their
+//!     native bit depth, with NO modality LUT, VOI window, or rescale applied.
+//!     This is the faithful archival copy: every bit of intensity information is
+//!     preserved, which is what hypo/hyper-intensity interpretation depends on.
+//!     Signed samples are shifted into the unsigned range by a recorded offset.
+//!
+//!   * [`RenderMode::Windowed`] — modality LUT + the file's VOI window applied
+//!     and the result expanded across the full 16-bit range, MONOCHROME1
+//!     inverted. This is what a human actually needs to *see* the image; it is
+//!     still encoded losslessly (16-bit PNG / FlateDecode in PDF), just mapped
+//!     for display.
+//!
+//! Grayscale is preserved at 16 bits. Colour images (rare for CT/MR/XR — some
+//! XA/secondary-capture) fall back to lossless 8-bit RGB.
+//!
+//! All access is read-only; nothing is ever written back to a source file.
+
+use std::path::Path;
+
+use dicom::dictionary_std::tags;
+use dicom::object::open_file;
+use dicom::pixeldata::{
+    ConvertOptions, ModalityLutOption, PhotometricInterpretationOption, PixelDecoder,
+    PixelRepresentation,
+};
+use printpdf::{RawImage, RawImageData, RawImageFormat};
+
+use crate::error::{Error, Result};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenderMode {
+    /// Raw stored values, native bit depth, no windowing. Faithful/archival.
+    RawLossless,
+    /// Modality + VOI window applied, expanded to 16-bit, for human viewing.
+    Windowed,
+}
+
+/// Decoded pixels for one frame, ready to encode.
+pub enum Pixels {
+    /// 16-bit grayscale, row-major, length = width·height.
+    Gray16(Vec<u16>),
+    /// 8-bit RGB, row-major interleaved, length = width·height·3.
+    Rgb8(Vec<u8>),
+}
+
+pub struct DecodedImage {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Pixels,
+    /// For signed RawLossless grayscale: the offset added to every sample to
+    /// move it into the unsigned range (subtract it to recover the original
+    /// signed stored value). 0 otherwise.
+    pub applied_offset: i32,
+}
+
+/// Decode the first frame of a DICOM file under the requested render intent.
+pub fn decode(path: &Path, mode: RenderMode) -> Result<DecodedImage> {
+    let obj = open_file(path).map_err(|e| Error::ImageOpen {
+        path: path.to_path_buf(),
+        reason: e.to_string(),
+    })?;
+
+    if obj.get(tags::PIXEL_DATA).is_none() {
+        return Err(Error::NoPixelData { path: path.to_path_buf() });
+    }
+
+    let dec = obj.decode_pixel_data_frame(0).map_err(|e| Error::PixelDecode {
+        path: path.to_path_buf(),
+        reason: e.to_string(),
+    })?;
+
+    let width = dec.columns();
+    let height = dec.rows();
+    let samples = dec.samples_per_pixel();
+    let bits_stored = dec.bits_stored().max(1);
+    let signed = dec.pixel_representation() == PixelRepresentation::Signed;
+
+    let map_err = |e: dicom::pixeldata::Error| Error::PixelDecode {
+        path: path.to_path_buf(),
+        reason: e.to_string(),
+    };
+
+    if samples > 1 {
+        // Colour: lossless 8-bit RGB. Default options perform the photometric
+        // conversion (e.g. YBR → RGB).
+        let opts = ConvertOptions::new();
+        let rgb: Vec<u8> = dec.to_vec_frame_with_options(0, &opts).map_err(map_err)?;
+        return Ok(DecodedImage {
+            width,
+            height,
+            pixels: Pixels::Rgb8(rgb),
+            applied_offset: 0,
+        });
+    }
+
+    let (gray, applied_offset) = match mode {
+        RenderMode::RawLossless => {
+            let opts = ConvertOptions::new().with_modality_lut(ModalityLutOption::None);
+            let raw: Vec<i32> = dec.to_vec_frame_with_options(0, &opts).map_err(map_err)?;
+            let offset = if signed { 1i32 << (bits_stored - 1) } else { 0 };
+            let gray: Vec<u16> = raw
+                .iter()
+                .map(|&v| (v + offset).clamp(0, u16::MAX as i32) as u16)
+                .collect();
+            (gray, offset)
+        }
+        RenderMode::Windowed => {
+            let opts = ConvertOptions::new()
+                .with_photometric_interpretation(PhotometricInterpretationOption::InvertMonochrome1)
+                .force_16bit();
+            let gray: Vec<u16> = dec.to_vec_frame_with_options(0, &opts).map_err(map_err)?;
+            (gray, 0)
+        }
+    };
+
+    Ok(DecodedImage {
+        width,
+        height,
+        pixels: Pixels::Gray16(gray),
+        applied_offset,
+    })
+}
+
+/// Encode a decoded image to lossless PNG with maximum compression
+/// (`Compression::High`). 16-bit grayscale is written big-endian as the PNG
+/// spec requires; bit depth and intensity values are preserved exactly.
+pub fn encode_png(img: &DecodedImage) -> Result<Vec<u8>> {
+    let mut out: Vec<u8> = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut out, img.width, img.height);
+        encoder.set_compression(png::Compression::High);
+        match &img.pixels {
+            Pixels::Gray16(v) => {
+                encoder.set_color(png::ColorType::Grayscale);
+                encoder.set_depth(png::BitDepth::Sixteen);
+                let mut writer = encoder
+                    .write_header()
+                    .map_err(|e| Error::PngEncode(e.to_string()))?;
+                let mut bytes = Vec::with_capacity(v.len() * 2);
+                for s in v {
+                    bytes.extend_from_slice(&s.to_be_bytes());
+                }
+                writer
+                    .write_image_data(&bytes)
+                    .map_err(|e| Error::PngEncode(e.to_string()))?;
+            }
+            Pixels::Rgb8(v) => {
+                encoder.set_color(png::ColorType::Rgb);
+                encoder.set_depth(png::BitDepth::Eight);
+                let mut writer = encoder
+                    .write_header()
+                    .map_err(|e| Error::PngEncode(e.to_string()))?;
+                writer
+                    .write_image_data(v)
+                    .map_err(|e| Error::PngEncode(e.to_string()))?;
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Build a printpdf [`RawImage`] from a decoded image. 16-bit grayscale maps to
+/// `R16` and 8-bit colour to `RGB8`; both are embedded losslessly (FlateDecode)
+/// by printpdf, so full pixel fidelity survives into the PDF.
+pub fn to_raw_image(img: &DecodedImage) -> RawImage {
+    match &img.pixels {
+        Pixels::Gray16(v) => RawImage {
+            pixels: RawImageData::U16(v.clone()),
+            width: img.width as usize,
+            height: img.height as usize,
+            data_format: RawImageFormat::R16,
+            tag: Vec::new(),
+        },
+        Pixels::Rgb8(v) => RawImage {
+            pixels: RawImageData::U8(v.clone()),
+            width: img.width as usize,
+            height: img.height as usize,
+            data_format: RawImageFormat::RGB8,
+            tag: Vec::new(),
+        },
+    }
+}
+
+/// Encode an 8-bit, downscaled PNG preview suitable for inline viewing by the
+/// model (Claude can see 8-bit PNGs; it cannot render 16-bit). The longest side
+/// is capped at `max_dim`. Intended for visual discussion only — NOT a faithful
+/// export; use [`encode_png`] on a [`RenderMode::RawLossless`] decode for that.
+pub fn encode_preview_png_8bit(img: &DecodedImage, max_dim: u32) -> Result<Vec<u8>> {
+    use image::{DynamicImage, GrayImage, ImageFormat, RgbImage};
+
+    let dynimg = match &img.pixels {
+        Pixels::Gray16(v) => {
+            // Map 16-bit display values down to 8-bit (high byte).
+            let buf: Vec<u8> = v.iter().map(|&s| (s >> 8) as u8).collect();
+            let gi = GrayImage::from_raw(img.width, img.height, buf)
+                .ok_or_else(|| Error::PngEncode("grayscale buffer size mismatch".into()))?;
+            DynamicImage::ImageLuma8(gi)
+        }
+        Pixels::Rgb8(v) => {
+            let ri = RgbImage::from_raw(img.width, img.height, v.clone())
+                .ok_or_else(|| Error::PngEncode("rgb buffer size mismatch".into()))?;
+            DynamicImage::ImageRgb8(ri)
+        }
+    };
+
+    let scaled = if img.width.max(img.height) > max_dim {
+        dynimg.resize(max_dim, max_dim, image::imageops::FilterType::Triangle)
+    } else {
+        dynimg
+    };
+
+    let mut out = std::io::Cursor::new(Vec::new());
+    scaled
+        .write_to(&mut out, ImageFormat::Png)
+        .map_err(|e| Error::PngEncode(e.to_string()))?;
+    Ok(out.into_inner())
+}
+
+/// A solid mid-grey placeholder image of the given pixel size, used by the
+/// adjacency layout where a neighbour would be off the end of the series.
+pub fn grey_placeholder(width: u32, height: u32) -> RawImage {
+    let n = (width as usize) * (height as usize);
+    RawImage {
+        pixels: RawImageData::U16(vec![0x8000; n]),
+        width: width as usize,
+        height: height as usize,
+        data_format: RawImageFormat::R16,
+        tag: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dicom::core::{DataElement, PrimitiveValue, VR};
+    use dicom::dictionary_std::{tags, uids};
+    use dicom::object::{FileMetaTableBuilder, InMemDicomObject};
+
+    /// Write a tiny 4×4, 16-bit MONOCHROME2 CT image to a temp .dcm and return
+    /// the path (and the raw pixel values used).
+    fn write_synthetic_ct() -> (tempfile::TempDir, std::path::PathBuf, Vec<u16>) {
+        let pixels: Vec<u16> = (0u16..16).map(|i| i * 4000).collect(); // 0..60000
+        let us = |t, v: u16| DataElement::new(t, VR::US, PrimitiveValue::from(v));
+        let obj = InMemDicomObject::from_element_iter([
+            DataElement::new(tags::SOP_CLASS_UID, VR::UI, uids::CT_IMAGE_STORAGE),
+            DataElement::new(
+                tags::SOP_INSTANCE_UID,
+                VR::UI,
+                "2.25.123456789012345678901234567890",
+            ),
+            DataElement::new(tags::MODALITY, VR::CS, "CT"),
+            us(tags::SAMPLES_PER_PIXEL, 1),
+            DataElement::new(tags::PHOTOMETRIC_INTERPRETATION, VR::CS, "MONOCHROME2"),
+            us(tags::ROWS, 4),
+            us(tags::COLUMNS, 4),
+            us(tags::BITS_ALLOCATED, 16),
+            us(tags::BITS_STORED, 16),
+            us(tags::HIGH_BIT, 15),
+            us(tags::PIXEL_REPRESENTATION, 0),
+            DataElement::new(
+                tags::PIXEL_DATA,
+                VR::OW,
+                PrimitiveValue::U16(pixels.clone().into()),
+            ),
+        ]);
+        let file_obj = obj
+            .with_meta(
+                FileMetaTableBuilder::new().transfer_syntax(uids::EXPLICIT_VR_LITTLE_ENDIAN),
+            )
+            .expect("build meta");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("img0001.dcm");
+        file_obj.write_to_file(&path).expect("write dcm");
+        (dir, path, pixels)
+    }
+
+    #[test]
+    fn raw_lossless_roundtrips_pixel_values() {
+        let (_dir, path, pixels) = write_synthetic_ct();
+        let img = decode(&path, RenderMode::RawLossless).expect("decode raw");
+        assert_eq!(img.width, 4);
+        assert_eq!(img.height, 4);
+        assert_eq!(img.applied_offset, 0); // unsigned → no shift
+        match img.pixels {
+            Pixels::Gray16(v) => assert_eq!(v, pixels, "raw stored values must survive exactly"),
+            Pixels::Rgb8(_) => panic!("expected grayscale"),
+        }
+    }
+
+    #[test]
+    fn encodes_16bit_png_with_signature() {
+        let (_dir, path, _) = write_synthetic_ct();
+        let img = decode(&path, RenderMode::RawLossless).expect("decode");
+        let png = encode_png(&img).expect("encode png");
+        assert_eq!(&png[0..8], b"\x89PNG\r\n\x1a\n", "PNG magic");
+        // IHDR bit depth byte (offset 24) must be 16 for lossless grayscale.
+        assert_eq!(png[24], 16, "expected 16-bit PNG");
+    }
+
+    #[test]
+    fn windowed_decode_and_preview_succeed() {
+        let (_dir, path, _) = write_synthetic_ct();
+        let img = decode(&path, RenderMode::Windowed).expect("decode windowed");
+        let preview = encode_preview_png_8bit(&img, 256).expect("preview");
+        assert_eq!(&preview[0..8], b"\x89PNG\r\n\x1a\n");
+    }
+
+    #[test]
+    fn metadata_extraction_reads_geometry() {
+        let (_dir, path, _) = write_synthetic_ct();
+        let meta = crate::meta::extract(&path).expect("extract meta");
+        assert_eq!(meta.rows, Some(4));
+        assert_eq!(meta.columns, Some(4));
+        assert_eq!(meta.bits_stored, Some(16));
+        assert_eq!(meta.pixel_type.as_deref(), Some("unsigned"));
+        assert!(meta.summary.unwrap().contains("4×4"));
+    }
+}

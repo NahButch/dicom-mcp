@@ -1,0 +1,41 @@
+# Rust build output (anywhere a cargo invocation might land it)
+target/
+target-*/
+**/*.rs.bk
+Cargo.lock.bak
+
+# IDE / editor
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.DS_Store
+
+# Server-persisted state (normally lives in %LOCALAPPDATA% / ~/.local; ignore
+# here too in case a dev points --state-file at the repo).
+state.json
+
+# DICOM data must NEVER be committed — it is the user's private medical imaging.
+# Ignore every common DICOM container/extension and exported artifacts. The
+# test fixtures under tests/data are tiny, synthetic, and explicitly allow-listed.
+*.dcm
+*.DCM
+*.dicom
+*.ima
+*.IMA
+DICOMDIR
+dicomdir
+# Exported images / generated PDFs (default output lands in the OS data dir, but
+# guard against any landing in the tree).
+/out/
+*.exported.png
+*.report.pdf
+!tests/data/**
+
+# Env files
+.env
+.env.local
+
+# Temporary commit-message scratch files (PowerShell heredoc workaround).
+.commit-msg.tmp

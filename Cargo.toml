@@ -1,0 +1,58 @@
+[package]
+name = "dicom-mcp"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+description = "MCP server that lets a Claude user read their own DICOM imaging studies (CT/MR/XR) read-only"
+repository = "https://github.com/NahButch/dicom-mcp"
+readme = "README.md"
+keywords = ["mcp", "dicom", "medical-imaging", "radiology", "pacs"]
+categories = ["command-line-utilities", "science"]
+
+[dependencies]
+rmcp = { version = "1.7.0", features = ["server", "macros", "transport-io", "schemars"] }
+tokio = { version = "1.52", features = ["macros", "rt-multi-thread", "io-std", "signal"] }
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.150"
+schemars = "1"
+clap = { version = "4.6", features = ["derive"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+# Rolling file logs in the platform-neutral data/log directory.
+tracing-appender = "0.2"
+thiserror = "2.0"
+anyhow = "1.0"
+directories = "5"
+
+# DICOM parsing + pixel decoding. `native` (default) gives pure-Rust JPEG / RLE
+# decoders so there's no C toolchain / gdcm / openjpeg dependency on Windows.
+# `ndarray` lets us pull decoded frames out as a typed array for lossless export.
+# `inventory-registry` auto-registers transfer syntaxes (required to decode
+# compressed pixel data); `pixeldata` + `ndarray` give typed frame access via
+# the pure-Rust `native` decoders (pulled with pixeldata's defaults). `ul`
+# (DICOM networking) is intentionally left off — this server only reads files.
+dicom = { version = "0.9", default-features = false, features = [
+    "inventory-registry",
+    "pixeldata",
+    "ndarray",
+] }
+
+# Lossless 16-bit grayscale PNG export with maximum (Best) zlib compression.
+png = "0.18"
+# Used only for fitting / resizing 8-bit preview tiles in PDF layouts. The
+# lossless export path does NOT route through here.
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+# PDF document generator (centered-adjacency and grid layouts).
+printpdf = { version = "0.9", default-features = false, features = ["png"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+opt-level = 3
+panic = "abort"

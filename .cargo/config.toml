@@ -1,0 +1,5 @@
+# Keep build output inside the project even if the user's environment sets a
+# global $env:CARGO_TARGET_DIR. An env var still wins over this file; in a shell
+# that already exports CARGO_TARGET_DIR, clear it or pass `--target-dir target`.
+[build]
+target-dir = "target"
