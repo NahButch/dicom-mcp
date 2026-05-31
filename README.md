@@ -39,7 +39,8 @@ reports the studies it found:
 |------|--------------|
 | `scan_folder` | Recursively scan a folder for DICOMDIRs and load CT/MR/XR studies. Replies with the studies found. |
 | `list_studies` | List the studies currently loaded (persists across restarts). |
-| `get_study` | Series breakdown for one study (modality, number, name, image count). |
+| `get_study` | Series breakdown for one study (modality, number, name, image count) plus any attached reports. |
+| `get_report` | Retrieve a study's report: a Structured Report rendered to text inline, or an encapsulated PDF written to the output folder. |
 | `get_image_info` | Anonymized technical metadata for one image (see below). |
 | `view_image` | Inline 8-bit, window-leveled **preview** so the image can be looked at and discussed. |
 | `export_image_png` | **Lossless** PNG export — raw stored values at native bit depth by default (or window-leveled 16-bit). |
@@ -60,6 +61,18 @@ Only technical, non-identifying attributes:
 - **Acquisition date-time** and **scanner make/model.**
 - **Intensity mapping:** rescale slope/intercept and window center/width — so a
   clinician can interpret hypo/hyper-intensities.
+
+### Reports
+
+Studies often ship the report alongside the images, as a DICOM **Structured
+Report** (SR) or an **encapsulated PDF**. These live in `SR`/`DOC` series that
+the CT/MR/XR filter drops, so they're captured separately and listed per study
+(`report_count` / the `reports` array in `get_study`). `get_report` renders an
+SR to readable text inline (radiation-dose reports, key-object selections,
+findings — whatever the SR contains, walked from its content tree) or writes an
+encapsulated PDF to the output folder. A report is the patient's **own**
+document and may name them, so — unlike image metadata — it is returned as-is,
+not anonymized.
 
 ### Lossless export & fidelity
 

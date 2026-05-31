@@ -44,6 +44,48 @@ impl Modality {
     }
 }
 
+/// What kind of report a [`ReportRef`] points at. Reports live in SR / DOC
+/// series that the CT/MR/XR image filter drops, so they are captured separately
+/// and attached to their study.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReportKind {
+    /// DICOM Structured Report (renderable to text).
+    StructuredReport,
+    /// Encapsulated document (typically a PDF) embedded in a DICOM file.
+    EncapsulatedPdf,
+    /// Key Object Selection document (SR-like).
+    KeyObjectSelection,
+    /// Some other report-type record we recognized but can't classify.
+    Other,
+}
+
+impl ReportKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            ReportKind::StructuredReport => "structured report",
+            ReportKind::EncapsulatedPdf => "encapsulated PDF",
+            ReportKind::KeyObjectSelection => "key object selection",
+            ReportKind::Other => "report",
+        }
+    }
+}
+
+/// A report document attached to a study (radiologist's report, etc.).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReportRef {
+    /// Short, stable, non-identifying id.
+    pub id: String,
+    pub kind: ReportKind,
+    /// Absolute path to the referenced DICOM file (read-only; not surfaced).
+    pub path: PathBuf,
+    /// Referenced SOP Class UID of the document, if known (internal).
+    pub sop_class_uid: String,
+    /// Human-friendly title (DocumentTitle / concept name / record type).
+    pub title: String,
+    /// Content date, normalized to `YYYY-MM-DD`, if present.
+    pub date: Option<String>,
+}
+
 /// One referenced image instance within a series.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImageRef {
@@ -99,6 +141,11 @@ pub struct Study {
     /// StudyDate (0008,0020) normalized to `YYYY-MM-DD`, if present.
     pub date: Option<String>,
     pub series: Vec<Series>,
+    /// Report documents (SR / encapsulated PDF) attached to this study. These
+    /// are NOT imaging series — they hold the radiologist's report text or an
+    /// embedded PDF. Defaulted for back-compat with older state files.
+    #[serde(default)]
+    pub reports: Vec<ReportRef>,
     /// Absolute path of the DICOMDIR this study was loaded from (read-only).
     pub source_dicomdir: PathBuf,
     /// Optional disc/media label if the source looked like a burned disc.
@@ -127,6 +174,10 @@ impl Study {
 
     pub fn find_series(&self, series_id: &str) -> Option<&Series> {
         self.series.iter().find(|s| s.id == series_id)
+    }
+
+    pub fn find_report(&self, report_id: &str) -> Option<&ReportRef> {
+        self.reports.iter().find(|r| r.id == report_id)
     }
 }
 

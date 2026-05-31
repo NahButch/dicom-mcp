@@ -166,6 +166,7 @@ mod tests {
                 description: "axial".into(),
                 images: vec![],
             }],
+            reports: vec![],
             source_dicomdir: PathBuf::from("/x/DICOMDIR"),
             disc_label: None,
         }

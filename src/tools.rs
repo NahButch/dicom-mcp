@@ -43,6 +43,8 @@ struct StudySummary {
     modalities: Vec<&'static str>,
     series_count: usize,
     image_count: usize,
+    /// Number of attached reports (SR / encapsulated PDF) — get them with get_report.
+    report_count: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     disc: Option<String>,
 }
@@ -60,7 +62,27 @@ impl From<&Study> for StudySummary {
             modalities: s.modalities(),
             series_count: s.series_count(),
             image_count: s.image_count(),
+            report_count: s.reports.len(),
             disc: s.disc_label.clone(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct ReportSummary {
+    report_id: String,
+    kind: &'static str,
+    title: String,
+    date: Option<String>,
+}
+
+impl From<&crate::study::ReportRef> for ReportSummary {
+    fn from(r: &crate::study::ReportRef) -> Self {
+        ReportSummary {
+            report_id: r.id.clone(),
+            kind: r.kind.label(),
+            title: r.title.clone(),
+            date: r.date.clone(),
         }
     }
 }
@@ -156,10 +178,63 @@ impl DicomServer {
             return Ok(domain_error_to_result(Error::StudyNotFound(args.study_id)));
         };
         let series: Vec<SeriesSummary> = study.series.iter().map(SeriesSummary::from).collect();
+        let reports: Vec<ReportSummary> = study.reports.iter().map(ReportSummary::from).collect();
         tool_ok(&serde_json::json!({
             "study": StudySummary::from(&study),
             "series": series,
+            "reports": reports,
         }))
+    }
+
+    #[tool(
+        description = "Retrieve a report attached to a study. Pass study_id and the report_id from get_study. A DICOM Structured Report (SR) is rendered to readable text and returned inline — this is typically the radiologist's findings/impression, the most useful thing to bring to a doctor. An encapsulated PDF report is written to the server output folder (or output_path) and its path returned. NOTE: a report is the user's own document and may contain their name — it is returned as-is, not anonymized.",
+        annotations(title = "Get report", read_only_hint = true, open_world_hint = false)
+    )]
+    async fn get_report(
+        &self,
+        Parameters(args): Parameters<GetReportParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let Some(study) = self.registry.get(&args.study_id) else {
+            return Ok(domain_error_to_result(Error::StudyNotFound(args.study_id)));
+        };
+        let Some(report) = study.find_report(&args.report_id) else {
+            return Ok(domain_error_to_result(Error::SeriesNotFound {
+                study: args.study_id,
+                series: args.report_id,
+            }));
+        };
+        match crate::report::load(&report.path) {
+            Ok(crate::report::LoadedReport::Text(text)) => tool_ok(&serde_json::json!({
+                "report_id": report.id,
+                "kind": report.kind.label(),
+                "title": report.title,
+                "date": report.date,
+                "format": "text",
+                "text": text,
+            })),
+            Ok(crate::report::LoadedReport::Document { bytes, mime }) => {
+                let ext = if mime.contains("pdf") { "pdf" } else { "bin" };
+                let default_name = format!("{}_{}.{ext}", args.study_id, report.id);
+                let out = match self.resolve_output(args.output_path.as_deref(), &default_name) {
+                    Ok(p) => p,
+                    Err(e) => return Ok(domain_error_to_result(e)),
+                };
+                if let Err(e) = write_output(&out, &bytes) {
+                    return Ok(domain_error_to_result(e));
+                }
+                tool_ok(&serde_json::json!({
+                    "report_id": report.id,
+                    "kind": report.kind.label(),
+                    "title": report.title,
+                    "date": report.date,
+                    "format": "document",
+                    "mime": mime,
+                    "output_path": out.display().to_string(),
+                    "bytes": bytes.len(),
+                }))
+            }
+            Err(e) => Ok(domain_error_to_result(e)),
+        }
     }
 
     #[tool(
@@ -574,6 +649,16 @@ pub struct GeneratePdfParams {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct GetReportParams {
+    pub study_id: String,
+    /// report_id from get_study.
+    pub report_id: String,
+    /// Optional output path for encapsulated-PDF reports; defaults to the
+    /// server output folder. Ignored for text (SR) reports.
+    pub output_path: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ClearStudiesParams {
     /// Must be true; the tool refuses otherwise.
     pub confirm: bool,
@@ -655,7 +740,7 @@ impl ServerHandler for DicomServer {
             .with_server_info(Implementation::from_build_env())
             .with_protocol_version(ProtocolVersion::V_2024_11_05)
             .with_instructions(
-                "dicom-mcp lets a person read THEIR OWN medical imaging. To start, ask the user for the folder where their imaging lives (often a disc copied to a folder, containing a DICOMDIR) and call scan_folder with that absolute path. It loads CT, MR, and X-ray (CR/DX/XA/RF) studies only, strictly read-only, and replies with the studies found.\n\nThen: list_studies to see what's loaded; get_study for a study's series; get_image_info for one image's anonymized technical metadata; view_image to actually see a window-leveled preview and discuss it; export_image_png for a lossless full-bit-depth copy; generate_pdf (adjacency or grid layout) to make a document to share with a doctor.\n\nPRIVACY: never returns patient identifiers or UIDs — only technical/anonymized metadata. All exports go to the server's own output folder, never back into the user's imaging.\n\nNOT MEDICAL ADVICE: you can describe what's visible and help the user prepare questions, but you are not a radiologist; always direct diagnostic interpretation to their doctor/specialist.\n\nWhen a tool errors, the result carries `category` (user_input / user_data / unexpected) and often a `hint` — use them to coach the user or, for `unexpected`, optionally offer the `report_url`.",
+                "dicom-mcp lets a person read THEIR OWN medical imaging. To start, ask the user for the folder where their imaging lives (often a disc copied to a folder, containing a DICOMDIR) and call scan_folder with that absolute path. It loads CT, MR, and X-ray (CR/DX/XA/RF) studies only, strictly read-only, and replies with the studies found.\n\nThen: list_studies to see what's loaded; get_study for a study's series AND its attached reports; get_image_info for one image's anonymized technical metadata; view_image to actually see a window-leveled preview and discuss it; export_image_png for a lossless full-bit-depth copy; generate_pdf (adjacency or grid layout) to make a document to share with a doctor.\n\nREPORTS: many studies include the radiologist's report as a Structured Report or encapsulated PDF (see report_count / the reports list in get_study). get_report returns SR findings as text inline, or writes an encapsulated PDF to the output folder. The report is the user's OWN document and may contain their name — it is returned as-is (not anonymized), unlike image metadata. It is often the single most useful thing to review and bring to their doctor.\n\nPRIVACY: never returns patient identifiers or UIDs — only technical/anonymized metadata. All exports go to the server's own output folder, never back into the user's imaging.\n\nNOT MEDICAL ADVICE: you can describe what's visible and help the user prepare questions, but you are not a radiologist; always direct diagnostic interpretation to their doctor/specialist.\n\nWhen a tool errors, the result carries `category` (user_input / user_data / unexpected) and often a `hint` — use them to coach the user or, for `unexpected`, optionally offer the `report_url`.",
             )
     }
 }

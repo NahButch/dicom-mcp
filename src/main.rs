@@ -15,6 +15,7 @@ mod meta;
 mod paths;
 mod pdf;
 mod registry;
+mod report;
 mod scan;
 mod study;
 mod tools;

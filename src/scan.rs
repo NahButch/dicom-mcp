@@ -18,7 +18,9 @@ use dicom::object::open_file;
 
 use crate::dcm::{int_of, multi_str_of, str_of};
 use crate::error::{Error, Result};
-use crate::study::{ImageRef, Modality, Series, Study, normalize_da, short_id};
+use crate::study::{
+    ImageRef, Modality, ReportKind, ReportRef, Series, Study, normalize_da, short_id,
+};
 
 /// Hard cap on how many directories we'll descend into, so a user who pastes
 /// `C:\` doesn't hang the server. Generous for any real disc/export tree.
@@ -121,6 +123,8 @@ pub fn scan(root: &Path) -> Result<ScanReport> {
     for s in &mut studies {
         finalize_study(s);
     }
+    // After finalizing, drop any study left with no imaging and no reports.
+    studies.retain(|s| !s.series.is_empty() || !s.reports.is_empty());
 
     Ok(ScanReport {
         scanned_dirs,
@@ -149,6 +153,12 @@ fn merge_study(acc: &mut BTreeMap<String, Study>, incoming: Study) {
                             }
                         }
                     }
+                }
+            }
+            // Union reports by id (path+SOP), so re-scans don't duplicate.
+            for r in incoming.reports {
+                if !existing.reports.iter().any(|e| e.id == r.id) {
+                    existing.reports.push(r);
                 }
             }
         }
@@ -202,6 +212,7 @@ fn parse_dicomdir(path: &Path) -> Result<Vec<Study>> {
                     description: str_of(item, tags::STUDY_DESCRIPTION).unwrap_or_default(),
                     date: str_of(item, tags::STUDY_DATE).and_then(|d| normalize_da(&d)),
                     series: Vec::new(),
+                    reports: Vec::new(),
                     source_dicomdir: path.to_path_buf(),
                     disc_label: disc_label.clone(),
                 };
@@ -237,13 +248,7 @@ fn parse_dicomdir(path: &Path) -> Result<Vec<Study>> {
                     continue;
                 }
                 let (Some(si), Some(sei)) = (cur_study, cur_series) else { continue };
-                let Some(components) = multi_str_of(item, tags::REFERENCED_FILE_ID) else {
-                    continue;
-                };
-                let mut p = base.to_path_buf();
-                for c in &components {
-                    p.push(c);
-                }
+                let Some(p) = resolve_file_id(base, item) else { continue };
                 let sop = str_of(item, tags::REFERENCED_SOP_INSTANCE_UID_IN_FILE)
                     .or_else(|| str_of(item, tags::SOP_INSTANCE_UID))
                     .unwrap_or_default();
@@ -254,13 +259,58 @@ fn parse_dicomdir(path: &Path) -> Result<Vec<Study>> {
                     instance_number: int_of(item, tags::INSTANCE_NUMBER),
                 });
             }
+            // Report-bearing records live under SR / DOC series (which the
+            // modality filter drops), so capture them at the study level
+            // regardless of the current series.
+            "SR DOCUMENT" | "ENCAP DOC" | "KEY OBJECT DOC" | "KEY OBJECT SELECTION DOCUMENT" => {
+                let Some(si) = cur_study else { continue };
+                let Some(p) = resolve_file_id(base, item) else { continue };
+                let sop_class = str_of(item, tags::REFERENCED_SOP_CLASS_UID_IN_FILE)
+                    .unwrap_or_default();
+                let kind = match rtype.as_str() {
+                    "ENCAP DOC" => ReportKind::EncapsulatedPdf,
+                    "SR DOCUMENT" => ReportKind::StructuredReport,
+                    "KEY OBJECT DOC" | "KEY OBJECT SELECTION DOCUMENT" => {
+                        ReportKind::KeyObjectSelection
+                    }
+                    _ => ReportKind::Other,
+                };
+                let sop_uid = str_of(item, tags::REFERENCED_SOP_INSTANCE_UID_IN_FILE)
+                    .or_else(|| str_of(item, tags::SOP_INSTANCE_UID))
+                    .unwrap_or_default();
+                let title = str_of(item, tags::DOCUMENT_TITLE)
+                    .or_else(|| str_of(item, tags::SERIES_DESCRIPTION))
+                    .unwrap_or_else(|| kind.label().to_string());
+                let date = str_of(item, tags::CONTENT_DATE)
+                    .or_else(|| str_of(item, tags::STUDY_DATE))
+                    .and_then(|d| normalize_da(&d));
+                studies[si].reports.push(ReportRef {
+                    id: short_id("R", &format!("{}|{}", p.display(), sop_uid)),
+                    kind,
+                    path: p,
+                    sop_class_uid: sop_class,
+                    title,
+                    date,
+                });
+            }
             _ => {} // PATIENT, PRIVATE, etc. — not tracked here
         }
     }
 
-    // Drop studies that ended up with no allowed series.
-    studies.retain(|s| !s.series.is_empty());
+    // Drop studies that ended up with neither an allowed series nor a report.
+    studies.retain(|s| !s.series.is_empty() || !s.reports.is_empty());
     Ok(studies)
+}
+
+/// Resolve a directory record's Referenced File ID (0004,1500) — a list of
+/// path components relative to the DICOMDIR's directory — to an absolute path.
+fn resolve_file_id(base: &Path, item: &dicom::object::InMemDicomObject) -> Option<PathBuf> {
+    let components = multi_str_of(item, tags::REFERENCED_FILE_ID)?;
+    let mut p = base.to_path_buf();
+    for c in &components {
+        p.push(c);
+    }
+    Some(p)
 }
 
 /// Order series and images deterministically and assign 1-based image indices.
@@ -285,6 +335,8 @@ fn finalize_study(study: &mut Study) {
     // A series with zero resolvable images is noise; drop it, then drop the
     // study if nothing survives.
     study.series.retain(|s| !s.images.is_empty());
+    // Deterministic report order: newest first, then by id.
+    study.reports.sort_by(|a, b| b.date.cmp(&a.date).then_with(|| a.id.cmp(&b.id)));
 }
 
 #[cfg(test)]
