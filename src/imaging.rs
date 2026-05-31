@@ -22,7 +22,7 @@
 use std::path::Path;
 
 use dicom::dictionary_std::tags;
-use dicom::object::open_file;
+use dicom::object::{OpenFileOptions, open_file};
 use dicom::pixeldata::{
     ConvertOptions, ModalityLutOption, PhotometricInterpretation, PixelDecoder, PixelRepresentation,
 };
@@ -36,6 +36,59 @@ pub enum RenderMode {
     RawLossless,
     /// Modality + VOI window applied, expanded to 16-bit, for human viewing.
     Windowed,
+}
+
+/// How to choose the window/level for [`RenderMode::Windowed`]. Window
+/// center/width are in modality-rescaled units — for CT that is Hounsfield
+/// units, so the named presets below are the standard radiology CT windows.
+#[derive(Debug, Clone, PartialEq)]
+pub enum WindowSpec {
+    /// Use the file's WindowCenter/WindowWidth; fall back to data min/max.
+    Default,
+    /// Always auto-window to the data's min/max.
+    Auto,
+    /// An explicit center/width.
+    Custom { center: f64, width: f64 },
+    /// A named CT preset (see [`preset_window`]).
+    Preset(String),
+}
+
+/// Resolve a named CT window preset (center, width) in Hounsfield units.
+/// Returns `None` for an unknown name. Common synonyms are accepted.
+pub fn preset_window(name: &str) -> Option<(f64, f64)> {
+    let key = name.trim().to_ascii_lowercase().replace([' ', '_'], "-");
+    let v = match key.as_str() {
+        "brain" | "head" => (40.0, 80.0),
+        "subdural" => (75.0, 215.0),
+        "stroke" => (35.0, 35.0),
+        "bone" | "spine-bone" => (400.0, 1800.0),
+        "lung" | "chest" => (-600.0, 1500.0),
+        "soft" | "soft-tissue" | "spine-soft" => (40.0, 400.0),
+        "abdomen" => (40.0, 350.0),
+        "mediastinum" => (50.0, 350.0),
+        "liver" => (60.0, 160.0),
+        "angio" | "cta" => (300.0, 600.0),
+        _ => return None,
+    };
+    Some(v)
+}
+
+/// Resolve a [`WindowSpec`] to an explicit `(center, width)` pair, given the
+/// file's own values for `Default`. `None`/`None` means "auto-window to min/max".
+fn resolve_window(
+    spec: &WindowSpec,
+    file_wc: Option<f64>,
+    file_ww: Option<f64>,
+) -> Result<(Option<f64>, Option<f64>)> {
+    match spec {
+        WindowSpec::Default => Ok((file_wc, file_ww)),
+        WindowSpec::Auto => Ok((None, None)),
+        WindowSpec::Custom { center, width } => Ok((Some(*center), Some(*width))),
+        WindowSpec::Preset(name) => match preset_window(name) {
+            Some((c, w)) => Ok((Some(c), Some(w))),
+            None => Err(Error::InvalidWindow(name.clone())),
+        },
+    }
 }
 
 /// Decoded pixels for one frame, ready to encode.
@@ -56,8 +109,26 @@ pub struct DecodedImage {
     pub applied_offset: i32,
 }
 
-/// Decode the first frame of a DICOM file under the requested render intent.
-pub fn decode(path: &Path, mode: RenderMode) -> Result<DecodedImage> {
+/// Number of frames in a DICOM file (NumberOfFrames, 0028,0008), defaulting to
+/// 1. Reads only the header, so it's cheap. Returns 1 on any read error.
+pub fn frame_count(path: &Path) -> u32 {
+    OpenFileOptions::new()
+        .read_until(tags::PIXEL_DATA)
+        .open_file(path)
+        .ok()
+        .and_then(|obj| crate::dcm::int_of(&obj, tags::NUMBER_OF_FRAMES))
+        .map(|n| n.max(1) as u32)
+        .unwrap_or(1)
+}
+
+/// Decode one frame (0-based) of a DICOM file under the requested render intent.
+/// `window` is consulted only for [`RenderMode::Windowed`].
+pub fn decode(
+    path: &Path,
+    mode: RenderMode,
+    frame: u32,
+    window: &WindowSpec,
+) -> Result<DecodedImage> {
     let obj = open_file(path).map_err(|e| Error::ImageOpen {
         path: path.to_path_buf(),
         reason: e.to_string(),
@@ -67,7 +138,17 @@ pub fn decode(path: &Path, mode: RenderMode) -> Result<DecodedImage> {
         return Err(Error::NoPixelData { path: path.to_path_buf() });
     }
 
-    let dec = obj.decode_pixel_data_frame(0).map_err(|e| Error::PixelDecode {
+    let nframes = crate::dcm::int_of(&obj, tags::NUMBER_OF_FRAMES)
+        .unwrap_or(1)
+        .max(1) as u32;
+    if frame >= nframes {
+        return Err(Error::FrameOutOfRange {
+            frame: frame + 1, // report 1-based
+            count: nframes,
+        });
+    }
+
+    let dec = obj.decode_pixel_data_frame(frame).map_err(|e| Error::PixelDecode {
         path: path.to_path_buf(),
         reason: e.to_string(),
     })?;
@@ -83,6 +164,8 @@ pub fn decode(path: &Path, mode: RenderMode) -> Result<DecodedImage> {
         reason: e.to_string(),
     };
 
+    // decode_pixel_data_frame returns a single-frame object, so the frame index
+    // into to_vec_frame_with_options is always 0 here.
     if samples > 1 {
         // Colour: lossless 8-bit RGB. Default options perform the photometric
         // conversion (e.g. YBR → RGB).
@@ -121,8 +204,11 @@ pub fn decode(path: &Path, mode: RenderMode) -> Result<DecodedImage> {
                 .and_then(|r| r.first().copied())
                 .map(|r| (r.slope, r.intercept))
                 .unwrap_or((1.0, 0.0));
-            let wc = crate::dcm::float_of(&obj, tags::WINDOW_CENTER);
-            let ww = crate::dcm::float_of(&obj, tags::WINDOW_WIDTH);
+            let (wc, ww) = resolve_window(
+                window,
+                crate::dcm::float_of(&obj, tags::WINDOW_CENTER),
+                crate::dcm::float_of(&obj, tags::WINDOW_WIDTH),
+            )?;
             let inverted =
                 dec.photometric_interpretation() == &PhotometricInterpretation::Monochrome1;
             (window_to_u16(&raw, slope, intercept, wc, ww, inverted), 0)
@@ -339,7 +425,7 @@ mod tests {
     #[test]
     fn raw_lossless_roundtrips_pixel_values() {
         let (_dir, path, pixels) = write_synthetic_ct();
-        let img = decode(&path, RenderMode::RawLossless).expect("decode raw");
+        let img = decode(&path, RenderMode::RawLossless, 0, &WindowSpec::Default).expect("decode raw");
         assert_eq!(img.width, 4);
         assert_eq!(img.height, 4);
         assert_eq!(img.applied_offset, 0); // unsigned → no shift
@@ -352,7 +438,7 @@ mod tests {
     #[test]
     fn encodes_16bit_png_with_signature() {
         let (_dir, path, _) = write_synthetic_ct();
-        let img = decode(&path, RenderMode::RawLossless).expect("decode");
+        let img = decode(&path, RenderMode::RawLossless, 0, &WindowSpec::Default).expect("decode");
         let png = encode_png(&img).expect("encode png");
         assert_eq!(&png[0..8], b"\x89PNG\r\n\x1a\n", "PNG magic");
         // IHDR bit depth byte (offset 24) must be 16 for lossless grayscale.
@@ -362,9 +448,56 @@ mod tests {
     #[test]
     fn windowed_decode_and_preview_succeed() {
         let (_dir, path, _) = write_synthetic_ct();
-        let img = decode(&path, RenderMode::Windowed).expect("decode windowed");
+        let img = decode(&path, RenderMode::Windowed, 0, &WindowSpec::Default).expect("decode windowed");
         let preview = encode_preview_png_8bit(&img, 256).expect("preview");
         assert_eq!(&preview[0..8], b"\x89PNG\r\n\x1a\n");
+    }
+
+    #[test]
+    fn presets_custom_windows_and_frame_bounds() {
+        assert_eq!(preset_window("bone"), Some((400.0, 1800.0)));
+        assert_eq!(preset_window("LUNG"), Some((-600.0, 1500.0)));
+        assert_eq!(preset_window("soft tissue"), Some((40.0, 400.0)));
+        assert_eq!(preset_window("nonsense"), None);
+
+        let (_dir, path, _) = write_synthetic_ct();
+        // A preset and a custom window both decode to 16-bit grayscale.
+        let bone = decode(&path, RenderMode::Windowed, 0, &WindowSpec::Preset("bone".into())).unwrap();
+        assert!(matches!(bone.pixels, Pixels::Gray16(_)));
+        let custom = decode(
+            &path,
+            RenderMode::Windowed,
+            0,
+            &WindowSpec::Custom { center: 100.0, width: 500.0 },
+        )
+        .unwrap();
+        assert!(matches!(custom.pixels, Pixels::Gray16(_)));
+
+        // Unknown preset and out-of-range frame both error cleanly.
+        assert!(matches!(
+            decode(&path, RenderMode::Windowed, 0, &WindowSpec::Preset("nope".into())),
+            Err(Error::InvalidWindow(_))
+        ));
+        assert!(matches!(
+            decode(&path, RenderMode::RawLossless, 3, &WindowSpec::Default),
+            Err(Error::FrameOutOfRange { count: 1, .. })
+        ));
+    }
+
+    #[test]
+    #[ignore = "manual visual check; needs DICOM_MCP_CT pointing at a CT DICOM file"]
+    fn ct_window_visual_check() {
+        let Ok(p) = std::env::var("DICOM_MCP_CT") else { return };
+        let path = std::path::Path::new(&p);
+        let out = std::path::Path::new("D:/code/_win_check");
+        std::fs::create_dir_all(out).unwrap();
+        for name in ["bone", "lung", "soft-tissue", "brain"] {
+            let img =
+                decode(path, RenderMode::Windowed, 0, &WindowSpec::Preset(name.into())).unwrap();
+            let png = encode_preview_png_8bit(&img, 512).unwrap();
+            std::fs::write(out.join(format!("{name}.png")), &png).unwrap();
+        }
+        println!("wrote window previews to {}", out.display());
     }
 
     #[test]

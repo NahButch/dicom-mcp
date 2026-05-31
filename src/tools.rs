@@ -21,7 +21,7 @@ use rmcp::{
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Category, Error};
-use crate::imaging::{self, RenderMode};
+use crate::imaging::{self, RenderMode, WindowSpec};
 use crate::registry::StudyRegistry;
 use crate::study::{Series, Study};
 
@@ -259,7 +259,7 @@ impl DicomServer {
     }
 
     #[tool(
-        description = "Render one image as an inline 8-bit PNG preview so it can be looked at and discussed, alongside its anonymized metadata. The preview is window-leveled for visibility and downscaled (default longest side 1024 px) — it is NOT a faithful export. For a lossless, full-bit-depth copy use export_image_png. Image index is 1-based.",
+        description = "Render one image as an inline 8-bit PNG preview so it can be looked at and discussed, alongside its anonymized metadata. The preview is window-leveled for visibility and downscaled (default longest side 1024 px) — it is NOT a faithful export; use export_image_png for that. Image index is 1-based. For a multiframe image, pass `frame` (1-based; see number_of_frames in get_image_info). For CT, set `window` to a preset (brain, subdural, stroke, bone, lung, soft-tissue, abdomen, mediastinum, liver, angio), \"default\", or \"auto\", or pass window_center + window_width for a custom window.",
         annotations(title = "View image", read_only_hint = true, open_world_hint = false)
     )]
     async fn view_image(
@@ -271,7 +271,9 @@ impl DicomServer {
             Err(e) => return Ok(domain_error_to_result(e)),
         };
         let max_dim = args.max_dim.unwrap_or(1024).clamp(64, 4096);
-        let decoded = match imaging::decode(&resolved.path, RenderMode::Windowed) {
+        let frame0 = args.frame.unwrap_or(1).saturating_sub(1);
+        let window = parse_window(args.window.as_deref(), args.window_center, args.window_width);
+        let decoded = match imaging::decode(&resolved.path, RenderMode::Windowed, frame0, &window) {
             Ok(d) => d,
             Err(e) => return Ok(domain_error_to_result(e)),
         };
@@ -283,7 +285,10 @@ impl DicomServer {
         let text = serde_json::to_string(&serde_json::json!({
             "position": resolved.position_json(),
             "metadata": meta,
-            "preview": { "format": "png", "bit_depth": 8, "windowed": true, "max_dim": max_dim },
+            "preview": {
+                "format": "png", "bit_depth": 8, "windowed": true,
+                "max_dim": max_dim, "frame": frame0 + 1, "window": format!("{window:?}"),
+            },
         }))
         .unwrap_or_default();
         Ok(CallToolResult::success(vec![
@@ -293,7 +298,7 @@ impl DicomServer {
     }
 
     #[tool(
-        description = "Export one image as a lossless PNG, preserving bit depth and intensities. By default (windowed=false) the RAW stored pixel values are written at native bit depth with no rescale/window — the faithful copy that hypo/hyper-intensity analysis needs (16-bit grayscale; signed pixels are shifted by a recorded offset). Set windowed=true to instead write a display window-leveled 16-bit image. Maximum PNG compression is used. The file is written to the server's output folder (or output_path if given) and the path is returned; the image is NOT sent inline. Image index is 1-based.",
+        description = "Export one image as a lossless PNG, preserving bit depth and intensities. By default (windowed=false) the RAW stored pixel values are written at native bit depth with no rescale/window — the faithful copy that hypo/hyper-intensity analysis needs (16-bit grayscale; signed pixels are shifted by a recorded offset). Set windowed=true to instead write a display window-leveled 16-bit image, optionally choosing a CT preset via `window` (brain/subdural/stroke/bone/lung/soft-tissue/abdomen/mediastinum/liver/angio, or default/auto) or window_center+window_width (window args are ignored when windowed=false). Maximum PNG compression is used. For a multiframe image pass `frame` (1-based). The file is written to the server's output folder (or output_path) and the path returned; the image is NOT sent inline. Image index is 1-based.",
         annotations(title = "Export lossless PNG", read_only_hint = true, open_world_hint = false)
     )]
     async fn export_image_png(
@@ -306,7 +311,9 @@ impl DicomServer {
         };
         let windowed = args.windowed.unwrap_or(false);
         let mode = if windowed { RenderMode::Windowed } else { RenderMode::RawLossless };
-        let decoded = match imaging::decode(&resolved.path, mode) {
+        let frame0 = args.frame.unwrap_or(1).saturating_sub(1);
+        let window = parse_window(args.window.as_deref(), args.window_center, args.window_width);
+        let decoded = match imaging::decode(&resolved.path, mode, frame0, &window) {
             Ok(d) => d,
             Err(e) => return Ok(domain_error_to_result(e)),
         };
@@ -316,8 +323,11 @@ impl DicomServer {
         };
         let kind = if windowed { "windowed" } else { "raw" };
         let default_name = format!(
-            "{}_{}_img{}_{kind}.png",
-            args.study_id, args.series_id, args.image
+            "{}_{}_img{}_f{}_{kind}.png",
+            args.study_id,
+            args.series_id,
+            args.image,
+            frame0 + 1
         );
         let out = match self.resolve_output(args.output_path.as_deref(), &default_name) {
             Ok(p) => p,
@@ -332,6 +342,8 @@ impl DicomServer {
             "format": "png",
             "lossless": true,
             "windowed": windowed,
+            "frame": frame0 + 1,
+            "window": if windowed { Some(format!("{window:?}")) } else { None },
             "bit_depth": match decoded.pixels { imaging::Pixels::Gray16(_) => 16, imaging::Pixels::Rgb8(_) => 8 },
             "applied_offset": decoded.applied_offset,
             "width": decoded.width,
@@ -467,7 +479,20 @@ impl DicomServer {
         let ym = study.date.as_deref().map(year_month).unwrap_or_default();
         let modality = series.modality.label();
         let sname = if series.description.is_empty() { "series" } else { &series.description };
-        let caption_for = |idx: usize| format!("{ym} {modality} {sname} Image{idx:02}");
+        let window = parse_window(args.window.as_deref(), args.window_center, args.window_width);
+
+        // Decode one (1-based image, 0-based frame) into a captioned tile.
+        let decode_tile = |img_idx: usize, frame0: u32, caption: String| -> crate::pdf::Tile {
+            match imaging::decode(
+                &series.images[img_idx - 1].path,
+                RenderMode::Windowed,
+                frame0,
+                &window,
+            ) {
+                Ok(img) => crate::pdf::Tile { image: Some(img), caption },
+                Err(_) => crate::pdf::Tile::placeholder(format!("{caption} (unreadable)")),
+            }
+        };
 
         match args.layout.to_ascii_lowercase().as_str() {
             "adjacency" => {
@@ -479,54 +504,109 @@ impl DicomServer {
                         count,
                     });
                 }
-                let tile = |offset: i64| -> crate::pdf::Tile {
-                    let idx = center_idx as i64 + offset;
-                    if idx >= 1 && (idx as usize) <= count {
-                        let i = idx as usize;
-                        match imaging::decode(&series.images[i - 1].path, RenderMode::Windowed) {
-                            Ok(img) => crate::pdf::Tile { image: Some(img), caption: caption_for(i) },
-                            Err(_) => crate::pdf::Tile::placeholder(format!("{} (unreadable)", caption_for(i))),
-                        }
+                let nframes = imaging::frame_count(&series.images[center_idx - 1].path);
+                let center_frame = args.frame.unwrap_or(1);
+
+                // Navigate by FRAME within a multiframe image, otherwise by
+                // IMAGE across the series. `step` walks whichever axis applies.
+                let multiframe = nframes > 1;
+                let (axis_len, anchor) = if multiframe {
+                    (nframes as usize, center_frame as usize)
+                } else {
+                    (count, center_idx)
+                };
+                if anchor < 1 || anchor > axis_len {
+                    return if multiframe {
+                        Err(Error::FrameOutOfRange { frame: anchor as u32, count: nframes })
                     } else {
-                        crate::pdf::Tile::placeholder("(end of series)")
+                        Err(Error::ImageOutOfRange {
+                            series: args.series_id.clone(),
+                            index: anchor,
+                            count,
+                        })
+                    };
+                }
+                let unit = if multiframe { "Frame" } else { "Image" };
+                let tile = |offset: i64| -> crate::pdf::Tile {
+                    let pos = anchor as i64 + offset;
+                    if pos < 1 || pos as usize > axis_len {
+                        return crate::pdf::Tile::placeholder("(end)");
+                    }
+                    let pos = pos as usize;
+                    let caption = format!("{ym} {modality} {sname} {unit}{pos:02}");
+                    if multiframe {
+                        decode_tile(center_idx, (pos - 1) as u32, caption)
+                    } else {
+                        decode_tile(pos, 0, caption)
                     }
                 };
-                let title = format!("{ym} {modality} {sname} — slice {center_idx}/{count}");
-                let bytes = crate::pdf::adjacency_pdf(
-                    &title,
-                    tile(0),
-                    tile(-2),
-                    tile(2),
-                    tile(-1),
-                    tile(1),
-                )?;
-                let name = format!("{}_{}_adjacency_img{}.pdf", args.study_id, args.series_id, center_idx);
+                let title = format!("{ym} {modality} {sname} — {} {anchor}/{axis_len}", unit.to_lowercase());
+                let bytes =
+                    crate::pdf::adjacency_pdf(&title, tile(0), tile(-2), tile(2), tile(-1), tile(1))?;
+                let name = format!(
+                    "{}_{}_adjacency_img{center_idx}_f{center_frame}.pdf",
+                    args.study_id, args.series_id
+                );
                 let summary = serde_json::json!({
-                    "layout": "adjacency", "center_image": center_idx, "image_count": count,
-                    "format": "pdf",
+                    "layout": "adjacency", "center_image": center_idx, "center_frame": center_frame,
+                    "navigated_by": if multiframe { "frame" } else { "image" },
+                    "image_count": count, "frame_count": nframes, "format": "pdf",
                 });
                 Ok((bytes, name, summary))
             }
             "grid" => {
-                let from = args.from.unwrap_or(1).max(1);
-                let to = args.to.unwrap_or(count).min(count);
-                if from > to || from > count {
-                    return Err(Error::InvalidImageRange { from, to });
-                }
                 let cols = args.cols.unwrap_or(4);
-                let mut tiles = Vec::new();
-                for i in from..=to {
-                    match imaging::decode(&series.images[i - 1].path, RenderMode::Windowed) {
-                        Ok(img) => tiles.push(crate::pdf::Tile { image: Some(img), caption: caption_for(i) }),
-                        Err(_) => tiles.push(crate::pdf::Tile::placeholder(format!("{} (unreadable)", caption_for(i)))),
-                    }
-                }
-                let title = format!("{ym} {modality} {sname} — images {from}-{to} of {count}");
+                // If an image is named and it's multiframe, the grid is a
+                // contact sheet of its FRAMES; otherwise of the series' images.
+                let multiframe_img = args
+                    .image
+                    .filter(|&i| series.image_at(i).is_some())
+                    .filter(|&i| imaging::frame_count(&series.images[i - 1].path) > 1);
+
+                let (tiles, from, to, axis_total, title, name, by) =
+                    if let Some(img_idx) = multiframe_img {
+                        let nframes = imaging::frame_count(&series.images[img_idx - 1].path) as usize;
+                        let from = args.from.unwrap_or(1).max(1);
+                        let to = args.to.unwrap_or(nframes).min(nframes);
+                        if from > to || from > nframes {
+                            return Err(Error::InvalidImageRange { from, to });
+                        }
+                        let tiles: Vec<crate::pdf::Tile> = (from..=to)
+                            .map(|f| {
+                                decode_tile(
+                                    img_idx,
+                                    (f - 1) as u32,
+                                    format!("{ym} {modality} {sname} Frame{f:02}"),
+                                )
+                            })
+                            .collect();
+                        let title = format!("{ym} {modality} {sname} — frames {from}-{to} of {nframes}");
+                        let name = format!(
+                            "{}_{}_grid_img{img_idx}_f{from}-{to}.pdf",
+                            args.study_id, args.series_id
+                        );
+                        (tiles, from, to, nframes, title, name, "frame")
+                    } else {
+                        let from = args.from.unwrap_or(1).max(1);
+                        let to = args.to.unwrap_or(count).min(count);
+                        if from > to || from > count {
+                            return Err(Error::InvalidImageRange { from, to });
+                        }
+                        let tiles: Vec<crate::pdf::Tile> = (from..=to)
+                            .map(|i| {
+                                decode_tile(i, 0, format!("{ym} {modality} {sname} Image{i:02}"))
+                            })
+                            .collect();
+                        let title = format!("{ym} {modality} {sname} — images {from}-{to} of {count}");
+                        let name =
+                            format!("{}_{}_grid_{from}-{to}.pdf", args.study_id, args.series_id);
+                        (tiles, from, to, count, title, name, "image")
+                    };
+
                 let bytes = crate::pdf::grid_pdf(&title, tiles, cols)?;
-                let name = format!("{}_{}_grid_{from}-{to}.pdf", args.study_id, args.series_id);
                 let summary = serde_json::json!({
-                    "layout": "grid", "from": from, "to": to, "cols": cols.clamp(1, 8),
-                    "image_count": count, "format": "pdf",
+                    "layout": "grid", "by": by, "from": from, "to": to, "total": axis_total,
+                    "cols": cols.clamp(1, 8), "format": "pdf",
                 });
                 Ok((bytes, name, summary))
             }
@@ -572,6 +652,21 @@ fn year_month(date: &str) -> String {
     date.get(0..7).unwrap_or(date).to_string()
 }
 
+/// Build a [`WindowSpec`] from tool args. An explicit center+width wins; else a
+/// named preset / "default" / "auto"; else the file's own window. An unknown
+/// preset name is passed through and rejected at decode time with a clear hint.
+fn parse_window(window: Option<&str>, wc: Option<f64>, ww: Option<f64>) -> WindowSpec {
+    if let (Some(center), Some(width)) = (wc, ww) {
+        return WindowSpec::Custom { center, width };
+    }
+    match window.map(|s| s.trim().to_ascii_lowercase()) {
+        None => WindowSpec::Default,
+        Some(s) if s.is_empty() || s == "default" => WindowSpec::Default,
+        Some(s) if s == "auto" => WindowSpec::Auto,
+        Some(s) => WindowSpec::Preset(s),
+    }
+}
+
 fn write_output(path: &Path, bytes: &[u8]) -> Result<(), Error> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| Error::OutputWrite {
@@ -614,6 +709,15 @@ pub struct ViewImageParams {
     pub series_id: String,
     /// 1-based image index within the series.
     pub image: usize,
+    /// 1-based frame for a multiframe image (default 1). See number_of_frames.
+    pub frame: Option<u32>,
+    /// CT window preset name (brain/subdural/stroke/bone/lung/soft-tissue/
+    /// abdomen/mediastinum/liver/angio), "default", or "auto".
+    pub window: Option<String>,
+    /// Custom window center (with window_width); overrides `window`.
+    pub window_center: Option<f64>,
+    /// Custom window width (with window_center).
+    pub window_width: Option<f64>,
     /// Longest side of the preview in pixels (default 1024, clamped 64–4096).
     pub max_dim: Option<u32>,
 }
@@ -626,6 +730,14 @@ pub struct ExportImageParams {
     pub image: usize,
     /// false (default) = raw lossless stored values; true = window-leveled 16-bit.
     pub windowed: Option<bool>,
+    /// 1-based frame for a multiframe image (default 1).
+    pub frame: Option<u32>,
+    /// Window preset / "default" / "auto" (only used when windowed=true).
+    pub window: Option<String>,
+    /// Custom window center (with window_width); only used when windowed=true.
+    pub window_center: Option<f64>,
+    /// Custom window width (with window_center).
+    pub window_width: Option<f64>,
     /// Optional explicit output file path; defaults to the server output folder.
     pub output_path: Option<String>,
 }
@@ -636,14 +748,24 @@ pub struct GeneratePdfParams {
     pub series_id: String,
     /// "adjacency" or "grid".
     pub layout: String,
-    /// Center image (1-based) for the "adjacency" layout.
+    /// Center image (1-based) for "adjacency". Also selects the image whose
+    /// FRAMES a "grid" lays out when that image is multiframe.
     pub image: Option<usize>,
-    /// Inclusive 1-based range start for the "grid" layout (default 1).
+    /// 1-based center frame for "adjacency" on a multiframe image (default 1).
+    pub frame: Option<u32>,
+    /// Inclusive 1-based range start for "grid" (default 1). Indexes frames
+    /// when `image` is a multiframe image, otherwise series images.
     pub from: Option<usize>,
-    /// Inclusive 1-based range end for the "grid" layout (default last image).
+    /// Inclusive 1-based range end for "grid" (default last).
     pub to: Option<usize>,
     /// Columns for the "grid" layout (default 4, clamped 1–8).
     pub cols: Option<usize>,
+    /// Window preset / "default" / "auto" applied to all images.
+    pub window: Option<String>,
+    /// Custom window center (with window_width); overrides `window`.
+    pub window_center: Option<f64>,
+    /// Custom window width (with window_center).
+    pub window_width: Option<f64>,
     /// Optional explicit output file path; defaults to the server output folder.
     pub output_path: Option<String>,
 }
@@ -759,5 +881,20 @@ mod tests {
     fn percent_encode_handles_unsafe() {
         assert_eq!(percent_encode("a b"), "a%20b");
         assert_eq!(percent_encode("Error: X"), "Error%3A%20X");
+    }
+
+    #[test]
+    fn parse_window_precedence() {
+        // Custom center+width wins over everything.
+        assert_eq!(
+            parse_window(Some("bone"), Some(40.0), Some(80.0)),
+            WindowSpec::Custom { center: 40.0, width: 80.0 }
+        );
+        assert_eq!(parse_window(None, None, None), WindowSpec::Default);
+        assert_eq!(parse_window(Some("default"), None, None), WindowSpec::Default);
+        assert_eq!(parse_window(Some("AUTO"), None, None), WindowSpec::Auto);
+        assert_eq!(parse_window(Some("Bone"), None, None), WindowSpec::Preset("bone".into()));
+        // A lone center without width is not enough for a custom window.
+        assert_eq!(parse_window(None, Some(40.0), None), WindowSpec::Default);
     }
 }

@@ -44,6 +44,14 @@ pub enum Error {
     },
 
     #[error(
+        "frame {frame} is out of range for this image (which has {count} frame(s), 1-based)"
+    )]
+    FrameOutOfRange { frame: u32, count: u32 },
+
+    #[error("unknown window preset {0:?}")]
+    InvalidWindow(String),
+
+    #[error(
         "modality {modality:?} is not accessible; dicom-mcp only reads CT, MR, and XR (CR/DX/XA/RF) studies"
     )]
     ModalityNotAllowed { modality: String },
@@ -134,6 +142,8 @@ impl Error {
             | Error::StudyNotFound(_)
             | Error::SeriesNotFound { .. }
             | Error::ImageOutOfRange { .. }
+            | Error::FrameOutOfRange { .. }
+            | Error::InvalidWindow(_)
             | Error::ModalityNotAllowed { .. }
             | Error::NoStudies
             | Error::InvalidLayout(_)
@@ -164,6 +174,8 @@ impl Error {
             Error::StudyNotFound(_) => Some("Call list_studies to see the loaded study IDs, or scan_folder to load more."),
             Error::SeriesNotFound { .. } => Some("Call get_study to list the series in that study and their IDs."),
             Error::ImageOutOfRange { .. } => Some("Image indices are 1-based. The error shows the valid count; pick an index within it."),
+            Error::FrameOutOfRange { .. } => Some("Frame indices are 1-based. This is a multiframe image; the error shows how many frames it has. get_image_info reports number_of_frames."),
+            Error::InvalidWindow(_) => Some("Use a known preset (brain, subdural, stroke, bone, lung, soft-tissue, abdomen, mediastinum, liver, angio), \"default\", \"auto\", or pass window_center + window_width for a custom window."),
             Error::ModalityNotAllowed { .. } => Some("dicom-mcp intentionally reads only CT, MR, and X-ray (CR/DX/XA/RF) studies. Other modalities are filtered out at scan time."),
             Error::NoStudies => Some("Call scan_folder with the folder the user pasted before listing or reading studies."),
             Error::InvalidLayout(_) => Some("Use layout \"adjacency\" (one centered image with its neighbors) or \"grid\" (a contact sheet of a series/range)."),
@@ -190,6 +202,8 @@ impl Error {
             Error::StudyNotFound(_) => "StudyNotFound",
             Error::SeriesNotFound { .. } => "SeriesNotFound",
             Error::ImageOutOfRange { .. } => "ImageOutOfRange",
+            Error::FrameOutOfRange { .. } => "FrameOutOfRange",
+            Error::InvalidWindow(_) => "InvalidWindow",
             Error::ModalityNotAllowed { .. } => "ModalityNotAllowed",
             Error::NoStudies => "NoStudies",
             Error::InvalidLayout(_) => "InvalidLayout",
