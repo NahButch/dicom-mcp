@@ -73,9 +73,10 @@ stored pixel values), so export is built around fidelity:
   `applied_offset` (subtract it to recover the original signed value). Pass
   `windowed: true` for a display-leveled 16-bit image instead.
 - The **PDF generator embeds images losslessly** at native resolution as 16-bit
-  grayscale (FlateDecode) and merely *scales* them by the PDF transform to fit
-  each cell — no resampling. Image-stream optimization is disabled so the
-  embedded pixels stay lossless. (Images are window-leveled for visibility.)
+  grayscale and merely *scales* them by the PDF transform to fit each cell — no
+  resampling. Streams use lossless **FlateDecode** (no DCT/JPEG, no downscaling),
+  so embedded pixels stay bit-exact while keeping the PDF compact. (Images are
+  window-leveled for visibility.)
 - `view_image` returns an 8-bit, downscaled preview purely so the model can see
   the picture — it is explicitly *not* a faithful copy.
 
@@ -95,16 +96,17 @@ stored pixel values), so export is built around fidelity:
 cargo build --release
 ```
 
-Requires Rust ≥ 1.85 (edition 2024). Pure-Rust DICOM decoders are used
-(`dicom-pixeldata`'s `native` feature), so there's no C toolchain, GDCM, or
-OpenJPEG dependency.
+Requires Rust ≥ 1.85 (edition 2024) and a **C compiler** (`cc`/MSVC) — JPEG 2000
+support compiles a bundled copy of the C OpenJPEG library (`openjpeg-sys`). No
+separate GDCM/OpenJPEG/`cmake` install is needed.
 
-> **JPEG 2000:** pixel decoding of JPEG 2000 frames
-> (`1.2.840.10008.1.2.4.90/.91`) is **not currently supported** — those frames
-> return a clean `PixelDecode` error (metadata still reads fine). Many PACS
-> exports use JPEG 2000, so this matters. See
-> [KNOWN_ISSUES.md](KNOWN_ISSUES.md) for the reason (an uncatchable abort in the
-> pure-Rust `openjp2` decoder) and the options to enable it.
+Decoders: uncompressed, RLE, and baseline/extended JPEG via pure-Rust `native`;
+**JPEG 2000** (`1.2.840.10008.1.2.4.90/.91`, very common in PACS exports) via C
+OpenJPEG. JPEG-LS and JPEG XL are not enabled. The `transfer_syntax` field in
+`get_image_info` reports what each image uses. See
+[KNOWN_ISSUES.md](KNOWN_ISSUES.md) for why the pure-Rust JPEG 2000 decoder is
+deliberately avoided (it aborts the process) and how to build without the C
+dependency.
 
 ## Running
 

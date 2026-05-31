@@ -37,13 +37,12 @@ dicom = { version = "0.9", default-features = false, features = [
     "pixeldata",
     "ndarray",
 ] }
-# NOTE on JPEG 2000 (transfer syntaxes 1.2.840.10008.1.2.4.90/.91), which is
-# common in real PACS exports: the dicom-rs pure-Rust decoder (`openjp2` via the
-# `jpeg2k` adapter) ABORTS the process on some real streams (a non-unwinding
-# panic in openjp2 0.6.1's tile decoder — uncatchable). We therefore do NOT
-# enable it; JPEG 2000 frames return a clean "unsupported transfer syntax"
-# error instead of crashing. Native/uncompressed/RLE/baseline-JPEG decode via
-# dicom-pixeldata's default `native` codecs. See KNOWN_ISSUES.md.
+# JPEG 2000 (transfer syntaxes 1.2.840.10008.1.2.4.90/.91) is common in real
+# PACS exports. We decode it via the mature C OpenJPEG library (`openjpeg-sys`),
+# NOT the pure-Rust `openjp2` port — the latter hits an uncatchable
+# non-unwinding panic on some real streams. This pulls in a bundled C build of
+# OpenJPEG (built via cc/cmake at compile time).
+dicom-pixeldata = { version = "0.9", default-features = false, features = ["openjpeg-sys"] }
 
 # Lossless 16-bit grayscale PNG export with maximum (Best) zlib compression.
 png = "0.18"

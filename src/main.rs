@@ -66,42 +66,6 @@ enum Command {
     },
     /// Print build/version info (also available as the `build_info` tool).
     Version,
-
-    /// Scan a folder for DICOMDIRs and print the studies found. A utility/debug
-    /// command that exercises the same code path as the `scan_folder` tool,
-    /// without starting the MCP server. Strictly read-only.
-    Scan {
-        /// Folder to scan (the directory containing a DICOMDIR, or a disc).
-        path: PathBuf,
-        /// Also probe the first image of each series and print its anonymized
-        /// technical metadata (validates the pixel/metadata path).
-        #[arg(long)]
-        probe: bool,
-    },
-
-    /// Scan a folder, then export image 1 of the first series of the first
-    /// study as lossless PNGs and build both PDF layouts, writing to a chosen
-    /// directory. Utility/debug command to validate the export + PDF paths on
-    /// real data. Read-only with respect to the source imaging.
-    Selftest {
-        /// Folder to scan.
-        path: PathBuf,
-        /// Directory to write the PNG/PDF outputs into.
-        #[arg(long, default_value = "selftest-out")]
-        out: PathBuf,
-    },
-
-    /// Walk a folder and attempt anonymized metadata extraction (and a pixel
-    /// decode) on EVERY file, regardless of name/extension — no DICOMDIR
-    /// required. Reports per-file ok/skip and timings. Useful for testing
-    /// extraction on a folder of loose / random images. Read-only.
-    ExtractDir {
-        /// Folder to walk.
-        path: PathBuf,
-        /// Also try a full pixel decode (not just header metadata).
-        #[arg(long)]
-        decode: bool,
-    },
 }
 
 fn main() -> ExitCode {
@@ -129,7 +93,11 @@ fn main() -> ExitCode {
 /// "platform-neutral system folder") plus a stderr mirror. stdout is never
 /// touched — it carries the MCP protocol.
 fn init_tracing() -> Option<tracing_appender::non_blocking::WorkerGuard> {
-    let filter = || EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    // Default to info, but silence the C OpenJPEG decoder's per-frame chatter
+    // ("Main header has been correctly decoded.") which otherwise floods logs
+    // on every JPEG 2000 frame.
+    let filter =
+        || EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info,jpeg2k=warn"));
 
     let stderr_layer = tracing_subscriber::fmt::layer()
         .with_writer(std::io::stderr)
@@ -168,9 +136,6 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             println!("{}", serde_json::to_string_pretty(&version::build_info())?);
             Ok(())
         }
-        Command::Scan { path, probe } => run_scan(&path, probe),
-        Command::Selftest { path, out } => run_selftest(&path, &out),
-        Command::ExtractDir { path, decode } => run_extract_dir(&path, decode),
         Command::Serve {
             check,
             ephemeral,
@@ -210,198 +175,6 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         }
     }
-}
-
-/// Utility command: scan a folder and print the studies (and optionally probe
-/// the first image of each series). Read-only.
-fn run_scan(path: &std::path::Path, probe: bool) -> Result<(), Box<dyn std::error::Error>> {
-    let report = scan::scan(path)?;
-    println!(
-        "Scanned {} folder(s); found {} DICOMDIR file(s); {} CT/MR/XR study(ies):\n",
-        report.scanned_dirs,
-        report.dicomdirs.len(),
-        report.studies.len()
-    );
-    for study in &report.studies {
-        let name = if study.description.is_empty() { "(no description)" } else { &study.description };
-        println!(
-            "[{}] {}  {}  — {:?}  ({} series, {} images)",
-            study.id,
-            study.date.as_deref().unwrap_or("????-??-??"),
-            name,
-            study.modalities(),
-            study.series_count(),
-            study.image_count()
-        );
-        if let Some(d) = &study.disc_label {
-            println!("    disc/folder: {d}");
-        }
-        for series in &study.series {
-            let sname = if series.description.is_empty() { "(no description)" } else { &series.description };
-            println!(
-                "    - [{}] {} #{:<4} {:<32} {} image(s)",
-                series.id,
-                series.modality.label(),
-                series.number.map(|n| n.to_string()).unwrap_or_else(|| "-".into()),
-                sname,
-                series.image_count()
-            );
-            if probe {
-                if let Some(img) = series.images.first() {
-                    match meta::extract(&img.path) {
-                        Ok(m) => println!(
-                            "        probe img1: {}  [TS {}]",
-                            m.summary.as_deref().unwrap_or("(no summary)"),
-                            m.transfer_syntax.as_deref().unwrap_or("?")
-                        ),
-                        Err(e) => println!("        probe img1 FAILED: {e}"),
-                    }
-                }
-            }
-        }
-        println!();
-    }
-    Ok(())
-}
-
-/// Utility command: exercise the export + PDF paths on real data.
-fn run_selftest(path: &std::path::Path, out: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
-    use crate::imaging::{self, RenderMode};
-
-    let report = scan::scan(path)?;
-    let study = report.studies.first().ok_or("no studies found")?;
-    let series = study.series.first().ok_or("study has no series")?;
-    std::fs::create_dir_all(out)?;
-    println!(
-        "Selftest on study [{}] series [{}] {} ({} images)\n",
-        study.id, series.id, series.description, series.image_count()
-    );
-
-    let img_path = &series.images[0].path;
-
-    // 1. Lossless raw PNG.
-    let raw = imaging::decode(img_path, RenderMode::RawLossless)?;
-    let raw_png = imaging::encode_png(&raw)?;
-    let raw_out = out.join("image1_raw.png");
-    std::fs::write(&raw_out, &raw_png)?;
-    println!(
-        "  raw lossless PNG : {} bytes  {}x{}  offset={}  -> {}",
-        raw_png.len(), raw.width, raw.height, raw.applied_offset, raw_out.display()
-    );
-
-    // 2. Windowed PNG.
-    let win = imaging::decode(img_path, RenderMode::Windowed)?;
-    let win_png = imaging::encode_png(&win)?;
-    let win_out = out.join("image1_windowed.png");
-    std::fs::write(&win_out, &win_png)?;
-    println!("  windowed PNG     : {} bytes -> {}", win_png.len(), win_out.display());
-
-    // 3. 8-bit preview.
-    let prev = imaging::encode_preview_png_8bit(&win, 512)?;
-    let prev_out = out.join("image1_preview.png");
-    std::fs::write(&prev_out, &prev)?;
-    println!("  8-bit preview    : {} bytes -> {}", prev.len(), prev_out.display());
-
-    // 4. Grid PDF (first up to 9 images).
-    let to = series.image_count().min(9);
-    let mut tiles = Vec::new();
-    for i in 1..=to {
-        let img = imaging::decode(&series.images[i - 1].path, RenderMode::Windowed)?;
-        tiles.push(pdf::Tile { image: Some(img), caption: format!("img{i:02}") });
-    }
-    let grid = pdf::grid_pdf("Selftest grid", tiles, 3)?;
-    let grid_out = out.join("grid.pdf");
-    std::fs::write(&grid_out, &grid)?;
-    println!("  grid PDF         : {} bytes -> {}", grid.len(), grid_out.display());
-
-    // 5. Adjacency PDF centered on a middle slice.
-    let center = (series.image_count() / 2).max(1);
-    let tile = |idx: i64| -> pdf::Tile {
-        let count = series.image_count() as i64;
-        if idx >= 1 && idx <= count {
-            match imaging::decode(&series.images[idx as usize - 1].path, RenderMode::Windowed) {
-                Ok(img) => pdf::Tile { image: Some(img), caption: format!("img{idx:02}") },
-                Err(_) => pdf::Tile::placeholder("(unreadable)"),
-            }
-        } else {
-            pdf::Tile::placeholder("(end)")
-        }
-    };
-    let c = center as i64;
-    let adj = pdf::adjacency_pdf("Selftest adjacency", tile(c), tile(c - 2), tile(c + 2), tile(c - 1), tile(c + 1))?;
-    let adj_out = out.join("adjacency.pdf");
-    std::fs::write(&adj_out, &adj)?;
-    println!("  adjacency PDF    : {} bytes -> {}", adj.len(), adj_out.display());
-
-    println!("\nAll export paths succeeded.");
-    Ok(())
-}
-
-/// Utility command: attempt extraction on every file under a folder. Tests
-/// extraction robustness on loose / random images (DICOM and non-DICOM alike).
-fn run_extract_dir(path: &std::path::Path, decode: bool) -> Result<(), Box<dyn std::error::Error>> {
-    use std::time::Instant;
-
-    // Collect every file, recursively.
-    let mut files = Vec::new();
-    let mut stack = vec![path.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
-        for e in entries.flatten() {
-            let p = e.path();
-            match e.file_type() {
-                Ok(ft) if ft.is_dir() => stack.push(p),
-                Ok(ft) if ft.is_file() => files.push(p),
-                _ => {}
-            }
-        }
-    }
-    files.sort();
-    println!("Found {} file(s) under {}\n", files.len(), path.display());
-
-    let (mut ok, mut skipped) = (0usize, 0usize);
-    let overall = Instant::now();
-    for f in &files {
-        let name = f.file_name().and_then(|s| s.to_str()).unwrap_or("?");
-        let t = Instant::now();
-        match meta::extract(f) {
-            Ok(m) => {
-                let ms = t.elapsed().as_millis();
-                let mut line = format!(
-                    "  OK   {name:<24} {:>5}ms  {}",
-                    ms,
-                    m.summary.as_deref().unwrap_or("(no summary)")
-                );
-                if decode {
-                    let dt = Instant::now();
-                    match imaging::decode(f, imaging::RenderMode::RawLossless) {
-                        Ok(img) => {
-                            let enc = Instant::now();
-                            let png = imaging::encode_png(&img).map(|b| b.len()).unwrap_or(0);
-                            line.push_str(&format!(
-                                "  [decode {}ms, png {} bytes in {}ms]",
-                                dt.elapsed().as_millis(),
-                                png,
-                                enc.elapsed().as_millis()
-                            ));
-                        }
-                        Err(e) => line.push_str(&format!("  [decode FAILED: {e}]")),
-                    }
-                }
-                println!("{line}");
-                ok += 1;
-            }
-            Err(e) => {
-                println!("  SKIP {name:<24}        {} ({})", e.kind(), e.category().as_str());
-                skipped += 1;
-            }
-        }
-    }
-    println!(
-        "\n{ok} extracted, {skipped} skipped, in {} ms total",
-        overall.elapsed().as_millis()
-    );
-    Ok(())
 }
 
 fn emit_startup_header(registry: &StudyRegistry) {

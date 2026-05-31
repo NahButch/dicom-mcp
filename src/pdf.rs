@@ -15,8 +15,8 @@
 //! optimization is disabled in the save options for the same reason.
 
 use printpdf::{
-    BuiltinFont, Color, Op, PdfDocument, PdfFontHandle, PdfPage, PdfSaveOptions, Point, Pt, Rgb,
-    TextItem, XObjectTransform, Mm,
+    BuiltinFont, Color, ImageCompression, ImageOptimizationOptions, Op, PdfDocument, PdfFontHandle,
+    PdfPage, PdfSaveOptions, Point, Pt, Rgb, TextItem, XObjectTransform, Mm,
 };
 
 use crate::error::{Error, Result};
@@ -146,12 +146,24 @@ fn title_ops(ops: &mut Vec<Op>, title: &str) {
 }
 
 fn save(doc: &PdfDocument) -> Result<Vec<u8>> {
-    // Disable image stream optimization so embedded 16-bit images stay lossless.
+    // Compress embedded image streams LOSSLESSLY: FlateDecode, no resampling, no
+    // resize, no greyscale/alpha munging. This keeps full 16-bit pixel fidelity
+    // (no DCT/JPEG) while shrinking the PDF dramatically vs. storing raw. The
+    // default options would resize to 2 MB and pick lossy Auto compression —
+    // exactly what we must avoid — so every field is set explicitly.
+    let image_optimization = ImageOptimizationOptions {
+        quality: None,
+        max_image_size: None,           // never downscale
+        dither_greyscale: None,         // never dither
+        convert_to_greyscale: Some(false),
+        auto_optimize: Some(false),     // don't drop alpha / detect greyscale
+        format: Some(ImageCompression::Flate), // lossless
+    };
     let opts = PdfSaveOptions {
         optimize: true,
         subset_fonts: true,
         secure: true,
-        image_optimization: None,
+        image_optimization: Some(image_optimization),
     };
     let mut warnings = Vec::new();
     let bytes = doc.save(&opts, &mut warnings);
