@@ -43,5 +43,10 @@ pub fn build_info() -> serde_json::Value {
         "rustc": RUSTC,
         "modalities": ["CT", "MR", "XR (CR/DX/XA/RF)"],
         "access": "read-only",
+        // Whether this build includes the native (C/C++) image codecs. When
+        // false, JPEG 2000 / JPEG-LS frames return a clean decode error; all
+        // other transfer syntaxes still decode. See get_image_info's
+        // transfer_syntax field to diagnose a specific image.
+        "native_codecs": cfg!(feature = "native-codecs"),
     })
 }

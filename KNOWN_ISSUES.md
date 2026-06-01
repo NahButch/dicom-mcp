@@ -15,12 +15,14 @@ streams correctly.
 
 **Build implication:** because of this, building requires a **C compiler**
 (`cc`/MSVC) — `openjpeg-sys` compiles a bundled copy of OpenJPEG at build time.
-JPEG-LS support (the `charls` feature) additionally compiles the bundled C++
-**CharLS** library via `cmake`, so a **C++ compiler** and **cmake** are needed
-too. If you must build with zero C/C++ dependencies, drop the
-`dicom-pixeldata` features (`openjpeg-sys`, `charls`) in `Cargo.toml` — JPEG
-2000 / JPEG-LS frames will then return a clean `PixelDecode` error instead of
-decoding (metadata still works for them).
+JPEG-LS additionally compiles the bundled C++ **CharLS** library via `cmake`, so
+a **C++ compiler** and **cmake** are needed too. Both codecs live behind the
+**`native-codecs`** Cargo feature (on by default). Build with
+**`cargo build --no-default-features`** for a pure-Rust binary that needs zero
+C/C++ toolchain — it cross-compiles anywhere; JPEG 2000 / JPEG-LS frames then
+return a clean `PixelDecode` error instead of decoding (metadata still works for
+them), and `build_info` reports `native_codecs: false`. This one feature is the
+sole gate on the MSVC/CMake build requirement.
 
 ### Transfer-syntax coverage
 

@@ -111,22 +111,32 @@ stored pixel values), so export is built around fidelity:
 ## Building
 
 ```sh
-cargo build --release
+cargo build --release                        # full build (default features)
+cargo build --release --no-default-features   # pure-Rust, no C/C++ toolchain
 ```
 
-Requires Rust ≥ 1.85 (edition 2024), a **C compiler** (`cc`/MSVC), a **C++
-compiler**, and **cmake** — JPEG 2000 support compiles a bundled copy of the C
-OpenJPEG library (`openjpeg-sys`) and JPEG-LS support compiles the bundled C++
-CharLS library (`charls`, built via cmake).
+The build has **two modes**, controlled by the `native-codecs` Cargo feature
+(on by default):
 
-Decoders: uncompressed, RLE, and baseline/extended JPEG via pure-Rust `native`;
-**JPEG 2000** (`1.2.840.10008.1.2.4.90/.91`, very common in PACS exports) via C
-OpenJPEG; **JPEG-LS** (`1.2.840.10008.1.2.4.80/.81`) via C++ CharLS. JPEG XL is
-not enabled. The `transfer_syntax` field in
-`get_image_info` reports what each image uses. See
+- **Default** (`native-codecs` on) includes the native image codecs and so needs
+  Rust ≥ 1.85 (edition 2024), a **C compiler** (`cc`/MSVC), a **C++ compiler**,
+  and **cmake** — JPEG 2000 compiles a bundled copy of C OpenJPEG
+  (`openjpeg-sys`) and JPEG-LS compiles bundled C++ CharLS (`charls`, via cmake).
+- **`--no-default-features`** is a **pure-Rust binary that needs no C/C++
+  toolchain at all** — it builds and cross-compiles anywhere (e.g. a Windows
+  `.exe` from Linux). In this build, JPEG 2000 / JPEG-LS frames return a clean
+  decode error; every other transfer syntax still decodes.
+
+`build_info` reports `native_codecs` (true/false) so you can tell which kind of
+binary is running.
+
+Decoders: uncompressed, RLE, and baseline/extended JPEG via pure-Rust `native`
+(always available); **JPEG 2000** (`1.2.840.10008.1.2.4.90/.91`, very common in
+PACS exports) via C OpenJPEG and **JPEG-LS** (`1.2.840.10008.1.2.4.80/.81`) via
+C++ CharLS — both only in the `native-codecs` build. JPEG XL is not enabled. The
+`transfer_syntax` field in `get_image_info` reports what each image uses. See
 [KNOWN_ISSUES.md](KNOWN_ISSUES.md) for why the pure-Rust JPEG 2000 decoder is
-deliberately avoided (it aborts the process) and how to build without the C
-dependency.
+deliberately avoided (it aborts the process).
 
 ## Running
 

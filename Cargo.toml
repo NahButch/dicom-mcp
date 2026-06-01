@@ -10,6 +10,17 @@ readme = "README.md"
 keywords = ["mcp", "dicom", "medical-imaging", "radiology", "pacs"]
 categories = ["command-line-utilities", "science"]
 
+[features]
+# `native-codecs` adds the image codecs that require a C/C++ toolchain + CMake at
+# build time: JPEG 2000 via C OpenJPEG (openjpeg-sys) and JPEG-LS via C++ CharLS
+# (charls) — both common in real PACS exports. ON by default. Build with
+# `--no-default-features` for a pure-Rust binary that needs NO C/C++ toolchain
+# (cross-compiles anywhere; JPEG 2000 / JPEG-LS frames then return a clean
+# PixelDecode error, while every other transfer syntax still decodes). This is
+# the one knob that gates the MSVC/CMake build requirement.
+default = ["native-codecs"]
+native-codecs = ["dep:dicom-pixeldata"]
+
 [dependencies]
 rmcp = { version = "1.7.0", features = ["server", "macros", "transport-io", "schemars"] }
 tokio = { version = "1.52", features = ["macros", "rt-multi-thread", "io-std", "signal"] }
@@ -47,7 +58,7 @@ dicom = { version = "0.9", default-features = false, features = [
 # common in PACS exports, decoded via the mature C++ CharLS library (built at
 # compile time — needs a C++ compiler, which the OpenJPEG dependency already
 # implies).
-dicom-pixeldata = { version = "0.9", default-features = false, features = [
+dicom-pixeldata = { version = "0.9", default-features = false, optional = true, features = [
     "openjpeg-sys",
     "charls",
 ] }
