@@ -42,7 +42,15 @@ dicom = { version = "0.9", default-features = false, features = [
 # NOT the pure-Rust `openjp2` port — the latter hits an uncatchable
 # non-unwinding panic on some real streams. This pulls in a bundled C build of
 # OpenJPEG (built via cc/cmake at compile time).
-dicom-pixeldata = { version = "0.9", default-features = false, features = ["openjpeg-sys"] }
+#
+# `charls` adds JPEG-LS (transfer syntaxes 1.2.840.10008.1.2.4.80/.81), also
+# common in PACS exports, decoded via the mature C++ CharLS library (built at
+# compile time — needs a C++ compiler, which the OpenJPEG dependency already
+# implies).
+dicom-pixeldata = { version = "0.9", default-features = false, features = [
+    "openjpeg-sys",
+    "charls",
+] }
 
 # Lossless 16-bit grayscale PNG export with maximum (Best) zlib compression.
 png = "0.18"
@@ -61,4 +69,11 @@ lto = "fat"
 codegen-units = 1
 strip = "symbols"
 opt-level = 3
-panic = "abort"
+# Unwind (not abort) so a panic from the third-party DICOM parser/decoder choking
+# on a malformed/hostile file can be caught at the parse/decode boundary
+# (`dcm::open_lenient`, `imaging::decode*`) and turned into a clean error instead
+# of taking the whole long-running server down. This is safe now that JPEG 2000
+# is decoded via C OpenJPEG; the earlier abort choice existed only because the
+# pure-Rust openjp2 decoder could raise a NON-unwinding panic (see KNOWN_ISSUES),
+# and that decoder is not used.
+panic = "unwind"

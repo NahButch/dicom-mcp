@@ -164,6 +164,7 @@ mod tests {
                 modality_code: "CT".into(),
                 number: Some(1),
                 description: "axial".into(),
+                modality_inferred: false,
                 images: vec![],
             }],
             reports: vec![],

@@ -65,9 +65,23 @@ pub enum Error {
     #[error("requested image range is empty or reversed: {from}..={to}")]
     InvalidImageRange { from: usize, to: usize },
 
+    #[error("pixel coordinate ({x}, {y}) is outside the {width}×{height} image")]
+    PixelOutOfRange { x: i64, y: i64, width: u32, height: u32 },
+
+    #[error("measurement is not supported for this image: {0}")]
+    MeasurementUnsupported(String),
+
+    #[error("series cannot be reconstructed into a volume: {0}")]
+    Reconstruct(String),
+
     // ---- user data --------------------------------------------------------
     #[error("no DICOMDIR files were found under {path} (scanned {scanned} folder(s))")]
     NoDicomdir { path: PathBuf, scanned: usize },
+
+    #[error(
+        "no readable DICOM data found under {path}: no DICOMDIR index, and no loose DICOM files (scanned {scanned} folder(s))"
+    )]
+    NoDicomData { path: PathBuf, scanned: usize },
 
     #[error("failed to read DICOMDIR at {path}: {reason}")]
     DicomdirRead { path: PathBuf, reason: String },
@@ -147,9 +161,13 @@ impl Error {
             | Error::ModalityNotAllowed { .. }
             | Error::NoStudies
             | Error::InvalidLayout(_)
-            | Error::InvalidImageRange { .. } => Category::UserInput,
+            | Error::InvalidImageRange { .. }
+            | Error::PixelOutOfRange { .. }
+            | Error::MeasurementUnsupported(_)
+            | Error::Reconstruct(_) => Category::UserInput,
 
             Error::NoDicomdir { .. }
+            | Error::NoDicomData { .. }
             | Error::DicomdirRead { .. }
             | Error::ImageOpen { .. }
             | Error::NoPixelData { .. }
@@ -180,7 +198,11 @@ impl Error {
             Error::NoStudies => Some("Call scan_folder with the folder the user pasted before listing or reading studies."),
             Error::InvalidLayout(_) => Some("Use layout \"adjacency\" (one centered image with its neighbors) or \"grid\" (a contact sheet of a series/range)."),
             Error::InvalidImageRange { .. } => Some("Provide a 1-based inclusive range where `from` <= `to`, both within the series image count."),
+            Error::PixelOutOfRange { .. } => Some("Pixel coordinates are 0-based with the origin at the top-left: x is the column (0..columns-1), y is the row (0..rows-1). get_image_info reports rows/columns."),
+            Error::MeasurementUnsupported(_) => Some("Pixel-value sampling needs a single-channel grayscale image (CT/MR/XR). Colour or multi-channel images can't be measured this way."),
+            Error::Reconstruct(_) => Some("MPR/MIP needs a grayscale cross-sectional series with several parallel slices (a CT or MR stack, or one multiframe object). If the volume is too large, narrow it with the from/to slice range. Projection radiographs (a single XR) can't be reconstructed."),
             Error::NoDicomdir { .. } => Some("dicom-mcp loads studies via DICOMDIR index files (named \"DICOMDIR\", no extension). Confirm the folder is a real DICOM export/disc; many start at a DICOM/ subfolder."),
+            Error::NoDicomData { .. } => Some("Neither a DICOMDIR index nor any loose DICOM files (.dcm, or files with the DICM signature) were found. Confirm this is the folder that actually holds the imaging — for a burned disc, copy the whole disc to a folder and scan that."),
             Error::DicomdirRead { .. } => Some("The DICOMDIR may be truncated or not actually a DICOM file. If this came off a disc, try re-copying the whole disc to a folder and scanning that."),
             Error::ImageOpen { .. } => Some("The DICOMDIR references a file that's missing or unreadable — common when only part of a disc/export was copied. Copy the full folder tree and re-scan."),
             Error::NoPixelData { .. } => Some("This referenced object carries no image pixels (it may be a structured report or presentation state). Pick an IMAGE record from a CT/MR/XR series."),
@@ -208,7 +230,11 @@ impl Error {
             Error::NoStudies => "NoStudies",
             Error::InvalidLayout(_) => "InvalidLayout",
             Error::InvalidImageRange { .. } => "InvalidImageRange",
+            Error::PixelOutOfRange { .. } => "PixelOutOfRange",
+            Error::MeasurementUnsupported(_) => "MeasurementUnsupported",
+            Error::Reconstruct(_) => "Reconstruct",
             Error::NoDicomdir { .. } => "NoDicomdir",
+            Error::NoDicomData { .. } => "NoDicomData",
             Error::DicomdirRead { .. } => "DicomdirRead",
             Error::ImageOpen { .. } => "ImageOpen",
             Error::NoPixelData { .. } => "NoPixelData",

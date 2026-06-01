@@ -39,11 +39,14 @@ reports the studies it found:
 |------|--------------|
 | `scan_folder` | Recursively scan a folder for DICOMDIRs and load CT/MR/XR studies. Replies with the studies found. |
 | `list_studies` | List the studies currently loaded (persists across restarts). |
-| `get_study` | Series breakdown for one study (modality, number, name, image count) plus any attached reports. |
+| `get_study` | Series breakdown for one study (modality, number, name, image count) plus a per-series *representative* geometry block and any attached reports. Pass `thumbnails: true` to also attach a small inline preview of each series. |
 | `get_report` | Retrieve a study's report: a Structured Report rendered to text inline, or an encapsulated PDF written to the output folder. |
 | `get_image_info` | Anonymized technical metadata for one image (see below). |
 | `view_image` | Inline 8-bit, window-leveled **preview** so the image can be looked at and discussed. |
-| `export_image_png` | **Lossless** PNG export — raw stored values at native bit depth by default (or window-leveled 16-bit). |
+| `sample_pixel` | Read the pixel value at a point (raw stored + rescaled; **Hounsfield Units** for CT), with optional ROI mean/min/max/std over a radius. |
+| `measure_distance` | Straight-line distance between two points, in pixels and (when `PixelSpacing` is present) **millimetres**. |
+| `reconstruct_series` | Reformat a CT/MR slice stack into a different **plane** (axial / coronal / sagittal) or a **maximum-intensity projection** (MIP) over a slab, returned as an inline preview with corrected physical aspect. Optionally also writes a **lossless 16-bit PNG** of the plane (`export`/`output_path`; `raw` keeps HU values). |
+| `export_image_png` | **Lossless** PNG export — raw stored values at native bit depth by default (or window-leveled 16-bit). `compression` selects the (always-lossless) level. |
 | `generate_pdf` | Build a PDF in `adjacency` or `grid` layout to share with a clinician. |
 | `clear_studies` | Drop the loaded set (does not touch your files). Requires `confirm: true`. |
 | `build_info` | Version, git build/commit, **UTC compile time**, target, rustc. |
@@ -81,10 +84,12 @@ stored pixel values), so export is built around fidelity:
 
 - `export_image_png` defaults to the **raw stored pixel values at native bit
   depth**, with no modality LUT / VOI window / rescale applied — 16-bit
-  grayscale PNG with **maximum** (`Compression::High`) lossless compression.
-  Signed pixels are shifted into the unsigned range by a recorded
+  grayscale PNG. Signed pixels are shifted into the unsigned range by a recorded
   `applied_offset` (subtract it to recover the original signed value). Pass
-  `windowed: true` for a display-leveled 16-bit image instead.
+  `windowed: true` for a display-leveled 16-bit image instead. The `compression`
+  argument picks the PNG level — `balanced` (default; markedly faster than max
+  on large radiographs), `fast`, or `high`/`best`. **Every level is lossless**;
+  only encode speed and file size change.
 - The **PDF generator embeds images losslessly** at native resolution as 16-bit
   grayscale and merely *scales* them by the PDF transform to fit each cell — no
   resampling. Streams use lossless **FlateDecode** (no DCT/JPEG, no downscaling),
@@ -109,13 +114,15 @@ stored pixel values), so export is built around fidelity:
 cargo build --release
 ```
 
-Requires Rust ≥ 1.85 (edition 2024) and a **C compiler** (`cc`/MSVC) — JPEG 2000
-support compiles a bundled copy of the C OpenJPEG library (`openjpeg-sys`). No
-separate GDCM/OpenJPEG/`cmake` install is needed.
+Requires Rust ≥ 1.85 (edition 2024), a **C compiler** (`cc`/MSVC), a **C++
+compiler**, and **cmake** — JPEG 2000 support compiles a bundled copy of the C
+OpenJPEG library (`openjpeg-sys`) and JPEG-LS support compiles the bundled C++
+CharLS library (`charls`, built via cmake).
 
 Decoders: uncompressed, RLE, and baseline/extended JPEG via pure-Rust `native`;
 **JPEG 2000** (`1.2.840.10008.1.2.4.90/.91`, very common in PACS exports) via C
-OpenJPEG. JPEG-LS and JPEG XL are not enabled. The `transfer_syntax` field in
+OpenJPEG; **JPEG-LS** (`1.2.840.10008.1.2.4.80/.81`) via C++ CharLS. JPEG XL is
+not enabled. The `transfer_syntax` field in
 `get_image_info` reports what each image uses. See
 [KNOWN_ISSUES.md](KNOWN_ISSUES.md) for why the pure-Rust JPEG 2000 decoder is
 deliberately avoided (it aborts the process) and how to build without the C

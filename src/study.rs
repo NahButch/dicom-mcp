@@ -34,6 +34,33 @@ impl Modality {
         }
     }
 
+    /// Derive an allowed modality from the SOP Class UID, for de-identified
+    /// files that have had the Modality (0008,0060) element stripped (common in
+    /// RSNA / Kaggle and other research exports). Covers the standard image
+    /// Storage SOP classes for CT, MR, and the projection-radiography family.
+    pub fn from_sop_class_uid(uid: &str) -> Option<Self> {
+        match uid.trim() {
+            // CT Image Storage / Enhanced CT / Legacy Converted Enhanced CT.
+            "1.2.840.10008.5.1.4.1.1.2"
+            | "1.2.840.10008.5.1.4.1.1.2.1"
+            | "1.2.840.10008.5.1.4.1.1.2.2" => Some(Modality::Ct),
+            // MR Image Storage / Enhanced MR / Legacy Converted Enhanced MR.
+            "1.2.840.10008.5.1.4.1.1.4"
+            | "1.2.840.10008.5.1.4.1.1.4.1"
+            | "1.2.840.10008.5.1.4.1.1.4.4" => Some(Modality::Mr),
+            // CR; DX (for-presentation / for-processing); XA / Enhanced XA;
+            // RF / Enhanced RF.
+            "1.2.840.10008.5.1.4.1.1.1"
+            | "1.2.840.10008.5.1.4.1.1.1.1"
+            | "1.2.840.10008.5.1.4.1.1.1.1.1"
+            | "1.2.840.10008.5.1.4.1.1.12.1"
+            | "1.2.840.10008.5.1.4.1.1.12.1.1"
+            | "1.2.840.10008.5.1.4.1.1.12.2"
+            | "1.2.840.10008.5.1.4.1.1.12.2.1" => Some(Modality::Xr),
+            _ => None,
+        }
+    }
+
     /// Short display label used in filenames and PDF captions.
     pub fn label(self) -> &'static str {
         match self {
@@ -112,6 +139,11 @@ pub struct Series {
     pub number: Option<i64>,
     /// SeriesDescription (0008,103E) — the "seriesName".
     pub description: String,
+    /// True when the modality wasn't in the file (no Modality, no SOP Class UID)
+    /// and was inferred from the pixel signature (e.g. CT from Hounsfield-unit
+    /// rescale). Surfaced so the caller knows it's a best-effort classification.
+    #[serde(default)]
+    pub modality_inferred: bool,
     pub images: Vec<ImageRef>,
 }
 
@@ -221,6 +253,17 @@ mod tests {
         }
         assert_eq!(Modality::from_dicom_code("US"), None);
         assert_eq!(Modality::from_dicom_code("PT"), None);
+    }
+
+    #[test]
+    fn modality_from_sop_class_uid() {
+        assert_eq!(Modality::from_sop_class_uid("1.2.840.10008.5.1.4.1.1.2"), Some(Modality::Ct));
+        assert_eq!(Modality::from_sop_class_uid("1.2.840.10008.5.1.4.1.1.4"), Some(Modality::Mr));
+        assert_eq!(Modality::from_sop_class_uid("1.2.840.10008.5.1.4.1.1.1.1"), Some(Modality::Xr));
+        assert_eq!(Modality::from_sop_class_uid("1.2.840.10008.5.1.4.1.1.12.1"), Some(Modality::Xr));
+        // Ultrasound / unrelated → not allowed.
+        assert_eq!(Modality::from_sop_class_uid("1.2.840.10008.5.1.4.1.1.6.1"), None);
+        assert_eq!(Modality::from_sop_class_uid(""), None);
     }
 
     #[test]

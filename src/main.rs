@@ -20,6 +20,7 @@ mod scan;
 mod study;
 mod tools;
 mod version;
+mod volume;
 
 use std::path::PathBuf;
 use std::process::ExitCode;

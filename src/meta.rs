@@ -14,7 +14,6 @@
 use std::path::Path;
 
 use dicom::dictionary_std::tags;
-use dicom::object::OpenFileOptions;
 use serde::Serialize;
 
 use crate::dcm::{float_of, int_of, multi_float_of, str_of};
@@ -93,13 +92,12 @@ pub struct ImageMeta {
 
 /// Extract anonymized technical metadata from a referenced DICOM file.
 pub fn extract(path: &Path) -> Result<ImageMeta> {
-    let obj = OpenFileOptions::new()
-        .read_until(tags::PIXEL_DATA)
-        .open_file(path)
-        .map_err(|e| Error::ImageOpen {
+    let obj = crate::dcm::open_lenient(path, Some(tags::PIXEL_DATA)).map_err(|reason| {
+        Error::ImageOpen {
             path: path.to_path_buf(),
-            reason: e.to_string(),
-        })?;
+            reason,
+        }
+    })?;
 
     let transfer_syntax = {
         let ts = obj.meta().transfer_syntax().trim_matches(|c: char| c == '\0' || c == ' ');
@@ -116,11 +114,17 @@ pub fn extract(path: &Path) -> Result<ImageMeta> {
     let photometric = str_of(&obj, tags::PHOTOMETRIC_INTERPRETATION);
     let number_of_frames = int_of(&obj, tags::NUMBER_OF_FRAMES).or(Some(1));
 
+    // Dimensions are attacker-controlled; use checked arithmetic so a malformed
+    // header can't overflow (panic in debug, wrap in release) — fall back to no
+    // reported size rather than a bogus/negative one.
     let stored_pixel_bytes = match (rows, columns, bits_allocated) {
-        (Some(r), Some(c), Some(ba)) => {
+        (Some(r), Some(c), Some(ba)) if r >= 0 && c >= 0 && ba >= 0 => {
             let spp = samples_per_pixel.unwrap_or(1).max(1);
             let frames = number_of_frames.unwrap_or(1).max(1);
-            Some(r * c * spp * ((ba + 7) / 8) * frames)
+            r.checked_mul(c)
+                .and_then(|v| v.checked_mul(spp))
+                .and_then(|v| v.checked_mul((ba + 7) / 8))
+                .and_then(|v| v.checked_mul(frames))
         }
         _ => None,
     };

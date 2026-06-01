@@ -13,7 +13,7 @@
 use std::path::Path;
 
 use dicom::dictionary_std::tags;
-use dicom::object::{InMemDicomObject, open_file};
+use dicom::object::InMemDicomObject;
 
 use crate::dcm::{float_of, str_of};
 use crate::error::{Error, Result};
@@ -30,9 +30,9 @@ pub enum LoadedReport {
 /// object: an `EncapsulatedDocument` element ⇒ document; a `ContentSequence`
 /// ⇒ SR. Falls back to a small attribute summary if neither is present.
 pub fn load(path: &Path) -> Result<LoadedReport> {
-    let obj = open_file(path).map_err(|e| Error::ImageOpen {
+    let obj = crate::dcm::open_lenient(path, None).map_err(|reason| Error::ImageOpen {
         path: path.to_path_buf(),
-        reason: e.to_string(),
+        reason,
     })?;
 
     if let Some(elem) = obj.get(tags::ENCAPSULATED_DOCUMENT) {
@@ -194,6 +194,110 @@ fn numeric_value(item: &InMemDicomObject) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dicom::core::{DataElement, PrimitiveValue, VR};
+    use dicom::dictionary_std::uids;
+    use dicom::object::FileMetaTableBuilder;
+    use std::path::PathBuf;
+
+    const ENCAPSULATED_PDF_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.104.1";
+
+    /// Assemble a tiny but structurally valid single-page PDF (correct xref
+    /// offsets), so the generated fixture actually opens in a viewer.
+    fn minimal_pdf() -> Vec<u8> {
+        let stream = "BT /F1 18 Tf 20 100 Td (dicom-mcp encapsulated PDF sample) Tj ET";
+        let objs: Vec<String> = vec![
+            "<</Type/Catalog/Pages 2 0 R>>".into(),
+            "<</Type/Pages/Kids[3 0 R]/Count 1>>".into(),
+            "<</Type/Page/Parent 2 0 R/MediaBox[0 0 300 144]/Resources<</Font<</F1 4 0 R>>>>/Contents 5 0 R>>".into(),
+            "<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>".into(),
+            format!("<</Length {}>>stream\n{stream}\nendstream", stream.len()),
+        ];
+        let mut pdf = Vec::new();
+        pdf.extend_from_slice(b"%PDF-1.4\n");
+        let mut offsets = Vec::new();
+        for (i, body) in objs.iter().enumerate() {
+            offsets.push(pdf.len());
+            pdf.extend_from_slice(format!("{} 0 obj\n{body}\nendobj\n", i + 1).as_bytes());
+        }
+        let xref_off = pdf.len();
+        let n = objs.len() + 1;
+        pdf.extend_from_slice(format!("xref\n0 {n}\n").as_bytes());
+        pdf.extend_from_slice(b"0000000000 65535 f \n");
+        for off in &offsets {
+            pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(
+            format!("trailer\n<</Size {n}/Root 1 0 R>>\nstartxref\n{xref_off}\n%%EOF\n").as_bytes(),
+        );
+        pdf
+    }
+
+    /// Build an Encapsulated PDF Storage DICOM object around `pdf` and write it
+    /// to `path`. The OB stream is padded to even length with a trailing NUL, as
+    /// the standard requires (and as `load` trims back off).
+    fn write_encapsulated_pdf(path: &Path, pdf: &[u8]) {
+        let mut data = pdf.to_vec();
+        if data.len() % 2 == 1 {
+            data.push(0);
+        }
+        let obj = InMemDicomObject::from_element_iter([
+            DataElement::new(tags::SOP_CLASS_UID, VR::UI, ENCAPSULATED_PDF_STORAGE),
+            DataElement::new(tags::SOP_INSTANCE_UID, VR::UI, "2.25.300000000000000000000000001"),
+            DataElement::new(tags::STUDY_INSTANCE_UID, VR::UI, "2.25.300000000000000000000000010"),
+            DataElement::new(tags::SERIES_INSTANCE_UID, VR::UI, "2.25.300000000000000000000000020"),
+            DataElement::new(tags::MODALITY, VR::CS, "DOC"),
+            DataElement::new(tags::STUDY_DESCRIPTION, VR::LO, "Encapsulated PDF sample"),
+            DataElement::new(tags::SERIES_DESCRIPTION, VR::LO, "Radiology report"),
+            DataElement::new(tags::DOCUMENT_TITLE, VR::ST, "Radiology Report (sample)"),
+            DataElement::new(
+                tags::MIME_TYPE_OF_ENCAPSULATED_DOCUMENT,
+                VR::LO,
+                "application/pdf",
+            ),
+            DataElement::new(
+                tags::ENCAPSULATED_DOCUMENT,
+                VR::OB,
+                PrimitiveValue::U8(data.into()),
+            ),
+        ]);
+        let file_obj = obj
+            .with_meta(FileMetaTableBuilder::new().transfer_syntax(uids::EXPLICIT_VR_LITTLE_ENDIAN))
+            .expect("build meta");
+        file_obj.write_to_file(path).expect("write dcm");
+    }
+
+    #[test]
+    fn extracts_encapsulated_pdf_and_trims_padding() {
+        let pdf = minimal_pdf();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("report.dcm");
+        write_encapsulated_pdf(&path, &pdf);
+
+        match load(&path).expect("load encapsulated pdf") {
+            LoadedReport::Document { bytes, mime } => {
+                assert_eq!(mime, "application/pdf");
+                assert!(bytes.starts_with(b"%PDF"), "should be raw PDF bytes");
+                assert!(bytes.ends_with(b"%%EOF\n"), "padding NUL must be trimmed");
+                assert_eq!(bytes, pdf, "extracted bytes must equal the embedded PDF");
+            }
+            LoadedReport::Text(_) => panic!("expected a Document, got Text"),
+        }
+    }
+
+    /// Generate the encapsulated-PDF test fixture on disk. Set
+    /// `DICOM_MCP_FIXTURE_OUT` to the target `.dcm` path to write it:
+    ///   DICOM_MCP_FIXTURE_OUT=/path/encapsulated_pdf.dcm \
+    ///     cargo test write_pdf_fixture -- --ignored --nocapture
+    #[test]
+    #[ignore = "fixture generator; set DICOM_MCP_FIXTURE_OUT to write the file"]
+    fn write_pdf_fixture() {
+        let Ok(out) = std::env::var("DICOM_MCP_FIXTURE_OUT") else { return };
+        let out = PathBuf::from(out);
+        write_encapsulated_pdf(&out, &minimal_pdf());
+        eprintln!("wrote encapsulated-PDF fixture to {}", out.display());
+        // Sanity: it must round-trip through the loader.
+        assert!(matches!(load(&out), Ok(LoadedReport::Document { .. })));
+    }
 
     /// End-to-end real-data check: set DICOM_MCP_TEST_DIR to a folder of DICOM
     /// studies and run `cargo test -- --ignored`. Scans, prints per-study
