@@ -96,7 +96,7 @@ which is out of scope for a local single-user tool.
   (`compression: "high"` → `Compression::High`) on large projection radiographs
   (e.g. 2010×2446). `export_image_png` now defaults to `Compression::Balanced`,
   which is much faster for a small size penalty and still fully lossless; pass
-  `compression: "high"` when you want the smallest file. Build with `--release`
+  `compression: "high"` for the smallest file. Build with `--release`
   (LTO + `opt-level=3`) for production; debug builds are many times slower for
   the pixel-conversion and zlib/JPEG2000 paths.
 - A `grid` PDF over a very large series decodes and embeds every image at full

@@ -9,14 +9,14 @@ It is deliberately narrow and privacy-first:
 
 - **Read-only.** It never writes to, moves, or deletes a source DICOM file.
   Exports (PNG/PDF) are written only to the server's own output folder (or a
-  path you choose).
+  configured path).
 - **CT, MR, and X-ray only** (`CT`, `MR`, and the projection-radiography family
   `CR`/`DX`/`XA`/`RF`). Other modalities are filtered out at scan time.
 - **Anonymized.** Image metadata returned to the model is an allow-listed,
   non-identifying set. Patient names, IDs, birth dates, accession numbers,
   institutions, and DICOM UIDs are never read or surfaced.
-- **Not medical advice.** The server helps you *see* and *organize* your
-  imaging and prepare questions. Diagnosis belongs with your clinician.
+- **Not medical advice.** The server helps *surface* and *organize* a person's
+  imaging and prepare questions. Diagnosis belongs with a clinician.
 
 > ⚕️ This tool empowers individuals to access and understand their own imaging.
 > It is not a diagnostic device and does not replace professional radiological
@@ -26,7 +26,7 @@ It is deliberately narrow and privacy-first:
 
 DICOM studies — whether exported from a portal or burned on a disc — are
 indexed by a `DICOMDIR` file (a file literally named `DICOMDIR`, no extension).
-You give the server the folder your imaging lives in; it scans that folder and
+The server is pointed at the folder the imaging lives in; it scans that folder and
 **all subfolders** for every `DICOMDIR` (including a disc copied to disk), parses
 the `PATIENT → STUDY → SERIES → IMAGE` hierarchy, keeps the CT/MR/XR series, and
 reports the studies it found:
@@ -48,7 +48,7 @@ reports the studies it found:
 | `reconstruct_series` | Reformat a CT/MR slice stack into a different **plane** (axial / coronal / sagittal) or a **maximum-intensity projection** (MIP) over a slab, returned as an inline preview with corrected physical aspect. Optionally also writes a **lossless 16-bit PNG** of the plane (`export`/`output_path`; `raw` keeps HU values). |
 | `export_image_png` | **Lossless** PNG export — raw stored values at native bit depth by default (or window-leveled 16-bit). `compression` selects the (always-lossless) level. |
 | `generate_pdf` | Build a PDF in `adjacency` or `grid` layout to share with a clinician. |
-| `clear_studies` | Drop the loaded set (does not touch your files). Requires `confirm: true`. |
+| `clear_studies` | Drop the loaded set (does not touch source files). Requires `confirm: true`. |
 | `build_info` | Version, git build/commit, **UTC compile time**, target, rustc. |
 
 ### What image metadata is returned
@@ -127,7 +127,7 @@ The build has **two modes**, controlled by the `native-codecs` Cargo feature
   `.exe` from Linux). In this build, JPEG 2000 / JPEG-LS frames return a clean
   decode error; every other transfer syntax still decodes.
 
-`build_info` reports `native_codecs` (true/false) so you can tell which kind of
+`build_info` reports `native_codecs` (true/false) to indicate which kind of
 binary is running.
 
 Decoders: uncompressed, RLE, and baseline/extended JPEG via pure-Rust `native`
@@ -170,7 +170,7 @@ Flags:
 ## Files & logging
 
 Everything the server writes lives under the OS-standard per-user data
-directory (never inside your imaging folders):
+directory (never inside the imaging folders):
 
 - Windows `…\AppData\Local\dicom-mcp\`
 - macOS `~/Library/Application Support/dicom-mcp/`
@@ -187,8 +187,8 @@ directory (never inside your imaging folders):
 
 This software reads private medical data. By design it only ever surfaces the
 anonymized technical metadata listed above, never patient identifiers or UIDs,
-and writes nothing back to your imaging. The scrubbed `error.log` exists so you
-can *voluntarily* attach it to a bug report; review it first.
+and writes nothing back to the imaging. The scrubbed `error.log` exists so it
+can be *voluntarily* attached to a bug report; review it first.
 
 ## License
 
