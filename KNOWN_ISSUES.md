@@ -16,7 +16,7 @@ streams correctly.
 **Build implication:** because of this, building requires a **C compiler**
 (`cc`/MSVC) — `openjpeg-sys` compiles a bundled copy of OpenJPEG at build time.
 There is no separate system install or `cmake` package needed; it built cleanly
-with the MSVC toolchain. If you must build with zero C dependencies, drop the
+with the MSVC toolchain. To build with zero C dependencies, drop the
 `dicom-pixeldata`/`openjpeg-sys` line in `Cargo.toml` — JPEG 2000 frames will
 then return a clean `PixelDecode` error instead of decoding (metadata still
 works for them).
